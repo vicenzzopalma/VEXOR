@@ -1,9 +1,10 @@
 'use client';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { SystemOptOutRunsCard } from './system-opt-out';
 import Link from 'next/link';
 import {
   ArrowRight,
+  CircleStop,
   Clock3,
   GitBranch,
   History,
@@ -16,6 +17,7 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { useRouter } from 'next/navigation';
+import { executionStatuses } from '@eimax/workflow-schema';
 import {
   api,
   ApiError,
@@ -24,9 +26,23 @@ import {
   type LeadRecord,
   type ProjectRecord,
   type ProjectWorkflow,
+  type RetryExecutionResult,
 } from '@/lib/api';
 import { Button, Dialog, Loading } from './ui';
-import { RunLog } from './run-log';
+import { ExecutionResultDialog } from './run-log';
+import { ExecutionDuration, ExecutionLogs, RetryTags, StatusBadge, statusLabel, stepState } from './execution-logs';
+import {
+  ExecutionActions,
+  StopManyDialog,
+  describeFilters,
+  errorLabel,
+  groupRuns,
+  localMidnight,
+  stoppableTotal,
+  useControlsSupported,
+  useExecutionSearch,
+  useNotice,
+} from './workflow-runs';
 
 type Process = {
   id: string;
@@ -312,21 +328,25 @@ export function TemplateList() {
 export function RunList({ projectId }: { projectId?: string } = {}) {
   const Container = projectId ? 'section' : 'main';
   const [tab, setTab] = useState<'real' | 'simulation'>('real');
-  const [realRuns, setRealRuns] = useState<ExecutionRecord[]>();
   const [simRuns, setSimRuns] = useState<Run[]>();
-  const [error, setError] = useState('');
-  const [selected, setSelected] = useState<any>();
+  const [simError, setSimError] = useState('');
+  const [selectedReal, setSelectedReal] = useState<ExecutionRecord>();
+  const [selectedSim, setSelectedSim] = useState<Run>();
   const [flows, setFlows] = useState<ProjectWorkflow[]>([]);
   const [flowError, setFlowError] = useState('');
+  const [role, setRole] = useState('viewer');
   const [workflowId, setWorkflowId] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
   const [page, setPage] = useState(1);
-  const [total, setTotal] = useState(0);
-  const [legacy, setLegacy] = useState(false);
-  const [refreshingPage, setRefreshingPage] = useState(false);
+  const [auto, setAuto] = useState(true);
+  const [stopMany, setStopMany] = useState(false);
+  const [highlight, setHighlight] = useState<string>();
+  const supported = useControlsSupported();
+  const { notify, view: noticeView } = useNotice();
   const invalidDates = Boolean(fromDate && toDate && fromDate > toDate);
+  const filtered = Boolean(workflowId || statusFilter || fromDate || toDate);
 
   useEffect(() => {
     let active = true;
@@ -340,88 +360,88 @@ export function RunList({ projectId }: { projectId?: string } = {}) {
       .catch(() => {
         if (active) setFlowError('Não foi possível carregar os fluxos. Recarregue a página.');
       });
+    // Papel da sessão: só proprietário e editor param execuções em lote.
+    api<{ role: string }>('/me')
+      .then((me) => {
+        if (active) setRole(me.role);
+      })
+      .catch(() => {});
     return () => {
       active = false;
     };
   }, [projectId]);
 
+  const root = projectId ? `/projects/${projectId}/executions` : '/executions';
+  const range = useMemo(
+    () => ({
+      from: fromDate ? localMidnight(fromDate) : undefined,
+      until: toDate ? localMidnight(toDate, true) : undefined,
+    }),
+    [fromDate, toDate],
+  );
+  const query = useMemo(() => {
+    const params = new URLSearchParams({ page: String(page) });
+    if (workflowId) params.set('workflowId', workflowId);
+    if (statusFilter) params.set('status', statusFilter);
+    if (range.from) params.set('from', range.from);
+    if (range.until) params.set('until', range.until);
+    return params.toString();
+  }, [page, workflowId, statusFilter, range]);
+  const { data, loading, error, staleError, reload, patchRow } = useExecutionSearch({
+    path: `${root}/search`,
+    // API em execução sem a busca nova: as 50 mais recentes, sem filtros.
+    legacyPath: root,
+    query,
+    canFallback: true,
+    enabled: tab === 'real' && !invalidDates,
+    auto,
+  });
+  const legacy = !!data?.legacy;
   useEffect(() => {
+    if (!legacy) return;
+    setWorkflowId('');
+    setStatusFilter('');
+    setFromDate('');
+    setToDate('');
+    setPage(1);
+  }, [legacy]);
+  // Página que deixou de existir (execuções removidas por outro filtro): volta para a última.
+  useEffect(() => {
+    if (data && !data.legacy && page > 1 && !data.rows.length && data.total > 0)
+      setPage(Math.ceil(data.total / 20));
+  }, [data, page]);
+  useEffect(() => {
+    if (!highlight) return;
+    const timer = setTimeout(() => setHighlight(undefined), 8000);
+    return () => clearTimeout(timer);
+  }, [highlight]);
+  useEffect(() => {
+    if (tab !== 'simulation') return;
     let active = true;
-    let pending = false;
-    let legacyDetected = false;
-    setError('');
-    if (tab === 'real' && invalidDates)
-      return () => {
-        active = false;
-      };
-    if (tab === 'real') setRefreshingPage(true);
-    const refresh = async () => {
-      if (pending) return;
-      pending = true;
-      try {
-        if (tab === 'real') {
-          const root = projectId ? `/projects/${projectId}/executions` : '/executions';
-          const params = new URLSearchParams({ page: String(page) });
-          if (workflowId) params.set('workflowId', workflowId);
-          if (statusFilter) params.set('status', statusFilter);
-          const localMidnight = (date: string, followingDay = false) => {
-            const [year, month, day] = date.split('-').map(Number);
-            return new Date(year, month - 1, day + (followingDay ? 1 : 0)).toISOString();
-          };
-          if (fromDate) params.set('from', localMidnight(fromDate));
-          if (toDate) params.set('until', localMidnight(toDate, true));
-          let rows: ExecutionRecord[];
-          let count: number;
-          try {
-            if (legacyDetected) throw new ApiError('Consulta indisponível', 404);
-            const result = await api<{ items: ExecutionRecord[]; total: number; pageSize: number }>(
-              `${root}/search?${params}`,
-            );
-            rows = result.items;
-            count = result.total;
-            if (active) setLegacy(false);
-          } catch (e) {
-            if (!(e instanceof ApiError) || e.status !== 404) throw e;
-            legacyDetected = true;
-            rows = await api<ExecutionRecord[]>(root);
-            count = rows.length;
-            if (active) {
-              setLegacy(true);
-              setWorkflowId(''); setStatusFilter(''); setFromDate(''); setToDate(''); setPage(1);
-            }
-          }
-          if (!active) return;
-          setRealRuns(rows);
-          setTotal(count);
-          if (!legacyDetected && page > 1 && rows.length === 0 && count > 0) setPage(Math.ceil(count / 20));
-          setSelected((current: any) =>
-            current?.mode === 'real'
-              ? { ...(rows.find((r) => r.id === current.id) ?? current), mode: 'real' }
-              : current,
-          );
-        } else {
-          const rows = await api<Run[]>(projectId ? `/projects/${projectId}/simulations` : '/simulations');
-          if (!active) return;
-          setSimRuns(rows);
-        }
-        setError('');
-      } catch (e) {
-        if (active) setError((e as Error).message);
-      } finally {
-        pending = false;
-        if (active) setRefreshingPage(false);
-      }
-    };
-    void refresh();
-    const timer = tab === 'real' ? setInterval(() => void refresh(), 2000) : undefined;
+    api<Run[]>(projectId ? `/projects/${projectId}/simulations` : '/simulations')
+      .then((rows) => {
+        if (!active) return;
+        setSimRuns(rows);
+        setSimError('');
+      })
+      .catch((e) => {
+        if (active) setSimError((e as Error).message);
+      });
     return () => {
       active = false;
-      clearInterval(timer);
     };
-  }, [tab, projectId, workflowId, statusFilter, fromDate, toDate, page, invalidDates]);
+  }, [tab, projectId]);
 
-  const loading = tab === 'real' ? !realRuns && !error : !simRuns && !error;
-  if (loading) return <Loading />;
+  if (tab === 'real' ? !data && !error && !invalidDates : !simRuns && !simError) return <Loading />;
+  const flowName = (id: string) => flows.find((flow) => flow.id === id)?.name;
+  const pending = stoppableTotal(data?.stoppable);
+  const canControl = role === 'owner' || role === 'editor';
+  const total = data?.total ?? 0;
+  const afterRetry = (result: RetryExecutionResult) => {
+    setHighlight(result.execution.id);
+    if (page !== 1) setPage(1);
+    else void reload(true);
+  };
 
   return (
     <Container className="listing-page">
@@ -498,11 +518,11 @@ export function RunList({ projectId }: { projectId?: string } = {}) {
               }}
             >
               <option value="">Todos os estados</option>
-              <option value="QUEUED">Na fila</option>
-              <option value="RUNNING">Em andamento</option>
-              <option value="SUSPENDED">Aguardando</option>
-              <option value="COMPLETED">Concluída</option>
-              <option value="FAILED">Falhou</option>
+              {executionStatuses.map((value) => (
+                <option key={value} value={value}>
+                  {statusLabel(value)}
+                </option>
+              ))}
             </select>
           </label>
           <label>
@@ -531,7 +551,7 @@ export function RunList({ projectId }: { projectId?: string } = {}) {
           </label>
           <button
             className="btn"
-            disabled={legacy || !(workflowId || statusFilter || fromDate || toDate)}
+            disabled={legacy || !filtered}
             onClick={() => {
               setWorkflowId('');
               setStatusFilter('');
@@ -554,62 +574,106 @@ export function RunList({ projectId }: { projectId?: string } = {}) {
         </div>
       )}
 
-      {error && (
+      {tab === 'real' && (
+        <div className="vx-runs-toolbar">
+          <label className="vx-auto-refresh">
+            <input type="checkbox" checked={auto} onChange={(event) => setAuto(event.target.checked)} />
+            Atualizar automaticamente
+          </label>
+          {loading && (
+            <span className="vx-runs-loading" role="status">
+              <LoaderCircle size={13} className="spin" aria-hidden="true" /> Atualizando…
+            </span>
+          )}
+          {supported && canControl && !legacy && pending > 0 && (
+            <Button variant="danger" onClick={() => setStopMany(true)}>
+              <CircleStop size={14} aria-hidden="true" />
+              Parar execuções ({pending})
+            </Button>
+          )}
+        </div>
+      )}
+      {tab === 'real' && noticeView}
+      {tab === 'real' && staleError && !error && (
+        <p className="vx-runs-stale" role="status">
+          Não foi possível atualizar agora ({staleError}). As execuções abaixo podem estar desatualizadas.
+        </p>
+      )}
+
+      {(tab === 'real' ? error : simError) && (
         <div className="validation-errors" role="alert">
-          {error}
+          {tab === 'real' ? error : simError}
         </div>
       )}
 
       {tab === 'real' ? (
-        error ? null : refreshingPage && !invalidDates ? (
-          <p role="status">Carregando execuções…</p>
-        ) : invalidDates ? null : realRuns?.length ? (
-          <div className="runs-list">
-            {realRuns.map((row) => (
-              <article className="run-card" key={row.id}>
-                <span className="table-icon" style={{ color: '#7c3aed' }}>
-                  <Zap size={18} />
-                </span>
-                <div>
-                  <h3>{row.leadSummary ? `${row.leadSummary.name} (${row.leadSummary.company})` : flows.find((flow) => flow.id === row.workflowId)?.name || row.id}</h3>
-                  <p>
-                    {row.leadSummary && flows.find((flow) => flow.id === row.workflowId)?.name && `${flows.find((flow) => flow.id === row.workflowId)?.name} · `}
-                    {new Date(row.createdAt).toLocaleString('pt-BR')} ·{' '}
-                    {row.steps.filter((s) => s.status === 'success' || s.status === 'COMPLETED').length}{' '}
-                    etapas concluídas ·{' '}
-                    {row.leadSummary?.assignedTo ? `SDR: ${row.leadSummary.assignedTo}` : 'Sem atribuição'}
-                  </p>
-                </div>
-                <span
-                  className={`success-pill ${row.status === 'FAILED' ? 'execution-failed' : row.status === 'COMPLETED' ? '' : 'execution-pending'}`}
-                  style={row.status === 'COMPLETED' ? { background: '#dcfce7', color: '#166534' } : {}}
-                >
-                  {row.status === 'COMPLETED'
-                    ? 'Concluída'
-                    : row.status === 'SUSPENDED'
-                      ? 'Aguardando'
-                      : row.status === 'QUEUED'
-                        ? 'Na fila'
-                        : row.status === 'RUNNING'
-                          ? 'Em andamento'
-                          : row.status === 'FAILED'
-                            ? 'Falhou'
-                            : row.status}
-                </span>
-                <Button onClick={() => setSelected({ ...row, mode: 'real' })}>
-                  Consultar resultado <ArrowRight size={12} />
-                </Button>
-              </article>
-            ))}
-          </div>
-        ) : (
-          !error && (
-            <div className="empty-state">
-              <Zap size={32} />
-              <h3>{workflowId || statusFilter || fromDate || toDate ? 'Nenhuma execução encontrada' : 'Nenhuma execução real registrada'}</h3>
-              <p>{workflowId || statusFilter || fromDate || toDate ? 'Altere ou limpe os filtros para consultar outros resultados.' : 'Envie um lead por webhook ou execute um teste real do processo publicado.'}</p>
+        error || invalidDates ? null : data?.rows.length ? (
+          groupRuns(data.rows, page, data.inProgressCount).map((group) => (
+            <div className="vx-runs-group" key={group.title ?? 'todas'}>
+              {group.title && <h3 className="vx-runs-group-title">{group.title}</h3>}
+              <div className="runs-list" aria-busy={loading || undefined}>
+                {group.rows.map((row) => {
+                  const name = flowName(row.workflowId);
+                  return (
+                    <article className={`run-card vx-run-card${highlight === row.id ? ' is-new' : ''}`} key={row.id}>
+                      <span className="table-icon" style={{ color: '#7c3aed' }}>
+                        <Zap size={18} />
+                      </span>
+                      <div className="vx-run-card-main">
+                        <h3>
+                          {row.leadSummary
+                            ? `${row.leadSummary.name} (${row.leadSummary.company})`
+                            : name || row.id}
+                        </h3>
+                        <p className="vx-run-meta">
+                          {row.leadSummary && name && <span>{name}</span>}
+                          <span>{new Date(row.createdAt).toLocaleString('pt-BR')}</span>
+                          <ExecutionDuration execution={row} />
+                          <span>
+                            {(row.steps ?? []).filter((s) => stepState(s.status) === 'success').length} etapas
+                            concluídas
+                          </span>
+                          <span>
+                            {row.leadSummary?.assignedTo ? `SDR: ${row.leadSummary.assignedTo}` : 'Sem atribuição'}
+                          </span>
+                          {row.errorCode && <span>{errorLabel(row.errorCode)}</span>}
+                        </p>
+                      </div>
+                      <span className="vx-run-card-state">
+                        <StatusBadge status={row.status} />
+                        <RetryTags execution={row} />
+                      </span>
+                      <div className="vx-run-card-actions">
+                        <ExecutionActions
+                          execution={row}
+                          onStopped={(result) => {
+                            patchRow(result.execution);
+                            void reload(true);
+                          }}
+                          onRetried={afterRetry}
+                          onRefresh={() => void reload(true)}
+                          onNotice={notify}
+                        />
+                        <Button onClick={() => setSelectedReal(row)}>
+                          Consultar resultado <ArrowRight size={12} />
+                        </Button>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
             </div>
-          )
+          ))
+        ) : (
+          <div className="empty-state">
+            <Zap size={32} />
+            <h3>{filtered ? 'Nenhuma execução encontrada' : 'Nenhuma execução real registrada'}</h3>
+            <p>
+              {filtered
+                ? 'Altere ou limpe os filtros para consultar outros resultados.'
+                : 'Envie um lead por webhook ou execute um teste real do processo publicado.'}
+            </p>
+          </div>
         )
       ) : simRuns?.length ? (
         <div className="runs-list">
@@ -634,14 +698,14 @@ export function RunList({ projectId }: { projectId?: string } = {}) {
                       : 'Parcial: bloco não alcançado'
                     : 'Concluída'}
               </span>
-              <Button onClick={() => setSelected({ ...row, mode: 'simulation' })}>
+              <Button onClick={() => setSelectedSim(row)}>
                 Consultar resultado <ArrowRight size={12} />
               </Button>
             </article>
           ))}
         </div>
       ) : (
-        !error && (
+        !simError && (
           <div className="empty-state">
             <Clock3 size={32} />
             <h3>A história do seu processo começa com um teste</h3>
@@ -656,33 +720,54 @@ export function RunList({ projectId }: { projectId?: string } = {}) {
       {tab === 'real' && !legacy && !invalidDates && !error && (
         <nav className="execution-pagination" aria-label="Páginas de execuções">
           <span>
-            {total} {total === 1 ? 'execução' : 'execuções'} · Página {page} de{' '}
-            {Math.max(1, Math.ceil(total / 20))}
+            {total} {total === 1 ? 'execução' : 'execuções'} · Página {page} de {Math.max(1, Math.ceil(total / 20))}
           </span>
-          <Button disabled={page <= 1 || refreshingPage} onClick={() => setPage((value) => value - 1)}>
+          <Button disabled={page <= 1 || loading} onClick={() => setPage((value) => value - 1)}>
             Anterior
           </Button>
-          <Button
-            disabled={page * 20 >= total || refreshingPage}
-            onClick={() => setPage((value) => value + 1)}
-          >
+          <Button disabled={page * 20 >= total || loading} onClick={() => setPage((value) => value + 1)}>
             Próxima
           </Button>
         </nav>
       )}
 
-      {selected && (
-        <Dialog
-          title={
-            selected.mode === 'real'
-              ? `Execução Real · ${selected.leadSummary?.name || selected.id}`
-              : `Simulação · ${selected.workflowName}`
-          }
-          wide
-          onClose={() => setSelected(undefined)}
-        >
-          <RunLog run={selected} onClose={() => setSelected(undefined)} />
+      {selectedReal && (
+        <ExecutionResultDialog
+          initial={selectedReal}
+          onClose={() => setSelectedReal(undefined)}
+          onChanged={() => void reload(true)}
+          onRetried={afterRetry}
+        />
+      )}
+      {selectedSim && (
+        <Dialog title={`Simulação · ${selectedSim.workflowName}`} wide onClose={() => setSelectedSim(undefined)}>
+          <ExecutionLogs variant="dialog" simulation={selectedSim} />
         </Dialog>
+      )}
+      {stopMany && data?.stoppable && (
+        <StopManyDialog
+          stoppable={data.stoppable}
+          filters={{
+            ...(projectId ? { projectId } : {}),
+            ...(workflowId ? { workflowId } : {}),
+            ...(range.from ? { from: range.from } : {}),
+            ...(range.until ? { until: range.until } : {}),
+          }}
+          filterText={describeFilters({
+            flowName: workflowId ? flowName(workflowId) : undefined,
+            scope: projectId ? 'Todos os fluxos deste projeto' : 'Todos os fluxos da organização',
+            fromDate,
+            toDate,
+            status: statusFilter,
+          })}
+          statusFilter={statusFilter}
+          onClose={() => setStopMany(false)}
+          onDone={() => {
+            setStopMany(false);
+            void reload(true);
+          }}
+          onNotice={notify}
+        />
       )}
     </Container>
   );

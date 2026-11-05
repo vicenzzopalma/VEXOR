@@ -52,13 +52,18 @@ test('criar, personalizar, persistir, publicar, consultar versões e simular', a
   await page.getByRole('spinbutton', { name: 'Orçamento (R$)' }).fill('100');
   await page.getByRole('button', { name: 'Simular processo', exact: true }).click();
   await expect(page.getByRole('region', { name: 'Resultado da simulação' })).toBeVisible();
+  // Blocos não percorridos ficam recolhidos no painel de logs.
+  await page.getByRole('button', { name: /^Mostrar \d+ blocos não percorridos$/ }).click();
   await expect(page.locator('.log-skipped').filter({ hasText: 'Atribuir SDR' })).toBeVisible();
   await page
     .locator('.log-step')
     .filter({ hasText: 'Avaliar orçamento do lead' })
-    .getByRole('button')
+    .locator('.vx-log-select')
     .click();
-  await expect(page.locator('.log-details')).toContainText('"branch": "false"');
+  // Saída em tabela (somente leitura): o ramo tomado pela condição.
+  const output = page.locator('.log-details').getByRole('table', { name: 'Tabela da Saída' });
+  await expect(output.getByRole('columnheader', { name: 'branch' })).toBeVisible();
+  await expect(output.getByRole('cell', { name: 'false', exact: true })).toBeVisible();
   await expect(page.locator('.log-details')).not.toContainText('marina@example.com');
   await page.screenshot({ path: `docs/validation/editor-${testInfo.project.name}-simulation.png` });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);

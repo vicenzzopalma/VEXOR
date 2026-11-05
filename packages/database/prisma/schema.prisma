@@ -7,12 +7,16 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
+// No banco a ordem é QUEUED, RUNNING, COMPLETED, FAILED, SUSPENDED, CANCELED, CRASHED:
+// nunca ordene por status contando com a ordem daqui.
 enum ExecutionStatus {
   QUEUED
   RUNNING
   SUSPENDED
   COMPLETED
   FAILED
+  CANCELED
+  CRASHED
 }
 
 model Organization {
@@ -224,14 +228,32 @@ model Execution {
   maxAttempts    Int             @default(3)
   durationMs     Int?
   finishedAt     DateTime?
+  /// Bloco por onde uma repetição recomeça (nulo: sem ponto de retomada).
+  failedNodeId   String?
+  /// Estado mínimo para recomeçar em failedNodeId (nulo: recomeça do gatilho). Nunca sai pela API.
+  retryState     Json?
+  /// Na repetição: cópia do retryState da original, usada no primeiro segmento. Nunca sai pela API.
+  startState     Json?
+  /// Execução que esta repete (mesma empresa e mesmo fluxo).
+  retryOfId      String?          @map("retry_of_id")
+  retryOf        Execution?       @relation("ExecutionRetries", fields: [retryOfId, organizationId, workflowId], references: [id, organizationId, workflowId], onDelete: Restrict, onUpdate: NoAction)
+  retries        Execution[]      @relation("ExecutionRetries")
+  /// 'original' (mesma versão) ou 'current' (versão publicada mais recente).
+  retryMode      String?
+  /// Na original: a repetição que terminou com sucesso.
+  retrySuccessId String?          @map("retry_success_id")
+  /// Detalhes de CANCELED e CRASHED (ExecutionTermination em @eimax/workflow-schema).
+  termination    Json?
   steps          ExecutionStep[]
   notifications  Notification[]
   checkpoints    ExecutionCheckpoint[]
 
   @@unique([organizationId, workflowId, eventKey])
   @@unique([id, organizationId, workflowId, versionId])
+  @@unique([id, organizationId, workflowId])
   @@index([organizationId, createdAt])
   @@index([workflowId, status])
+  @@index([retryOfId])
 }
 
 model ExecutionCheckpoint {

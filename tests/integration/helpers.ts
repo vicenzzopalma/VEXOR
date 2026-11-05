@@ -1,5 +1,7 @@
 import { PrismaClient } from '@prisma/client';
 import { runNextExecution } from '@eimax/workflow-runtime';
+import { isTerminalStatus } from '@eimax/workflow-schema';
+/** Processa a fila até a execução terminar (COMPLETED, FAILED, CANCELED ou CRASHED). */
 export async function waitForExecution(id: string) {
   const db = new PrismaClient({
     datasources: {
@@ -13,7 +15,7 @@ export async function waitForExecution(id: string) {
   try {
     for (let i = 0; i < 100; i++) {
       const row = await db.execution.findUniqueOrThrow({ where: { id }, include: { steps: true } });
-      if (['COMPLETED', 'FAILED'].includes(row.status)) return row;
+      if (isTerminalStatus(row.status)) return row;
       await runNextExecution(db);
       await new Promise((r) => setTimeout(r, 20));
     }

@@ -45,6 +45,8 @@ export class DevelopmentGuard implements CanActivate {
         organizationId: membership.organizationId,
         role: membership.role,
         userId: prodSession.userId,
+        membershipId: membership.id,
+        displayName: membership.displayName,
       };
     } else {
       // 2. Fallback to development session
@@ -56,6 +58,8 @@ export class DevelopmentGuard implements CanActivate {
       req.access = {
         organizationId: devSession.membership.organizationId,
         role: devSession.membership.role,
+        membershipId: devSession.membership.id,
+        displayName: devSession.membership.displayName,
       };
     }
 

@@ -42,7 +42,7 @@ if (queued.executionId !== duplicate.executionId) throw new Error('Event was dup
 let execution;
 for (let attempt = 0; attempt < 100; attempt++) {
   execution = await api(`/executions/${queued.executionId}`);
-  if (['COMPLETED', 'FAILED'].includes(execution.status)) break;
+  if (['COMPLETED', 'FAILED', 'CANCELED', 'CRASHED'].includes(execution.status)) break;
   await new Promise((resolve) => setTimeout(resolve, 100));
 }
 if (execution?.status !== 'COMPLETED' || !execution.lead?.tags.includes('Lead qualificado'))

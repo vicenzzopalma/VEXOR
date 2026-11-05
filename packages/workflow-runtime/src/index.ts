@@ -1,14 +1,21 @@
 import { reserveDelivery, failDelivery } from './delivery';
 import { randomUUID } from 'node:crypto';
 import { Prisma, PrismaClient } from '@prisma/client';
-import { leadSchema, validateWorkflow, type Workflow } from '@eimax/workflow-schema';
+import {
+  leadSchema,
+  triggerTypes,
+  validateWorkflow,
+  type CrashDetector,
+  type ExecutionTermination,
+  type Lead,
+  type Workflow,
+} from '@eimax/workflow-schema';
 import {
   createProductionEffects,
   executeDurableSegment,
   type ContinuationState,
 } from '@eimax/workflow-engine';
 import { resumeDueExecution } from './resume';
-export { resumeDueExecution } from './resume';
 import {
   openSecrets,
   whatsappAdapter,
@@ -18,6 +25,116 @@ import {
   ConnectorError,
   connectionRevision,
 } from '@eimax/connectors';
+export { resumeDueExecution } from './resume';
+export {
+  ExecutionControlError,
+  retryAvailability,
+  retryExecution,
+  stopExecution,
+  stopExecutions,
+  stopFilterWhere,
+  type RetryTarget,
+  type StopActor,
+  type StopFilter,
+} from './control';
+
+/** Falhas de configuração detectadas por validateConnections: a pessoa resolve na configuração. */
+const configurationErrors = [
+  'EMAIL_CONNECTION_UNAVAILABLE',
+  'WHATSAPP_CONNECTION_UNAVAILABLE',
+  'WHATSAPP_TEMPLATE_NOT_APPROVED',
+  'WHATSAPP_CONVERSATION_EVENT_NOT_SUPPORTED',
+];
+const crashDetectors: Record<string, CrashDetector> = {
+  ATTEMPTS_EXHAUSTED: 'LEASE_EXPIRED',
+  EXECUTION_CONTEXT_FAILURE: 'START_FAILURE',
+  CHECKPOINT_PERSISTENCE_FAILURE: 'PERSISTENCE_FAILURE',
+  DATABASE_TRANSIENT_FAILURE: 'PERSISTENCE_FAILURE',
+};
+
+/**
+ * Início do segmento que vai rodar (ou que falhou sem gravar nada): o próximo bloco e o estado do
+ * checkpoint READY numa retomada de espera; o `nextNodeId` e o `startState` no primeiro segmento de
+ * uma repetição; o gatilho e estado nulo no primeiro segmento de uma execução comum. O segmento é
+ * atômico, então recomeçar daqui é seguro. Leia antes de mudar o checkpoint READY.
+ */
+async function segmentStart(
+  tx: Prisma.TransactionClient,
+  executionId: string,
+): Promise<{ nodeId: string | null; state: Prisma.JsonValue | null }> {
+  const row = await tx.execution.findUniqueOrThrow({
+    where: { id: executionId },
+    select: {
+      startState: true,
+      version: { select: { snapshot: true } },
+      checkpoints: { select: { status: true, nextNodeId: true, state: true } },
+    },
+  });
+  const ready = row.checkpoints.find((c) => c.status === 'READY');
+  if (ready) return { nodeId: ready.nextNodeId, state: ready.state };
+  if (row.checkpoints.length) return { nodeId: null, state: null };
+  if (row.startState && typeof row.startState === 'object') {
+    const next = (row.startState as { nextNodeId?: unknown }).nextNodeId;
+    return { nodeId: typeof next === 'string' ? next : null, state: row.startState };
+  }
+  const nodes = (row.version?.snapshot as { nodes?: unknown } | null | undefined)?.nodes;
+  const trigger = Array.isArray(nodes)
+    ? (nodes as Workflow['nodes']).find((n) => triggerTypes.includes(n?.type))
+    : undefined;
+  return { nodeId: trigger?.id ?? null, state: null };
+}
+
+/** Grava o ponto de repetição (bloco e estado anterior a ele). Estado nulo: recomeça do gatilho. */
+const retryPoint = (start: { nodeId: string | null; state: Prisma.JsonValue | null }) => ({
+  failedNodeId: start.nodeId,
+  retryState: start.nodeId && start.state !== null ? (start.state as Prisma.InputJsonValue) : Prisma.DbNull,
+});
+
+const crashed = (
+  errorCode: string,
+  start: { nodeId: string | null },
+  attempts: number,
+  at: Date,
+): ExecutionTermination => ({
+  kind: 'crashed',
+  at: at.toISOString(),
+  detector: crashDetectors[errorCode] ?? 'START_FAILURE',
+  errorCode,
+  nodeId: start.nodeId,
+  attempts,
+});
+
+/**
+ * Primeiro segmento de uma repetição: valida o estado guardado da original. `phone` e `message`
+ * nunca mudam durante a execução; se o estado mínimo os omitiu, voltam do evento congelado (a
+ * versão mais recente pode usá-los num bloco que a original não usava).
+ */
+function retryStartState(flow: Workflow, raw: Prisma.JsonValue, eventLead: Lead): ContinuationState {
+  const state = raw as unknown as Partial<ContinuationState> | null;
+  if (
+    !state ||
+    typeof state !== 'object' ||
+    typeof state.nextNodeId !== 'string' ||
+    !flow.nodes.some((n) => n.id === state.nextNodeId) ||
+    !Array.isArray(state.visited) ||
+    !state.visited.every((v) => typeof v === 'string') ||
+    state.visited.includes(state.nextNodeId) ||
+    (state.outputs !== undefined && (typeof state.outputs !== 'object' || state.outputs === null))
+  )
+    throw new Error('INVALID_START_STATE');
+  const lead = leadSchema.parse(state.lead);
+  return {
+    lead: {
+      ...lead,
+      ...(lead.phone === undefined && eventLead.phone !== undefined ? { phone: eventLead.phone } : {}),
+      ...(lead.message === undefined && eventLead.message !== undefined ? { message: eventLead.message } : {}),
+    },
+    outputs: state.outputs ?? {},
+    visited: state.visited,
+    nextNodeId: state.nextNodeId,
+    ...(typeof state.assignedTo === 'string' ? { assignedTo: state.assignedTo } : {}),
+  };
+}
 
 const include = { steps: { orderBy: { createdAt: 'asc' as const } } };
 export interface EnqueueParams {
@@ -165,6 +282,9 @@ export async function reserveExecution(prisma: PrismaClient, leaseMs = 30000): P
         errorCode: 'LEASE_EXPIRED',
       });
     if (row.segmentAttempt >= row.maxAttempts) {
+      // O lease venceu seguidas vezes: quebrada e visível, com o início do segmento como ponto de
+      // repetição (o segmento é atômico e não deixou efeito parcial).
+      const start = await segmentStart(tx, row.id);
       await tx.executionCheckpoint.updateMany({
         where: { executionId: row.id, status: 'READY' },
         data: {
@@ -173,15 +293,19 @@ export async function reserveExecution(prisma: PrismaClient, leaseMs = 30000): P
           revision: { increment: 1 },
         },
       });
+      const now = new Date();
       await tx.execution.update({
         where: { id: row.id },
         data: {
-          status: 'FAILED',
+          status: 'CRASHED',
           errorCode: 'ATTEMPTS_EXHAUSTED',
-          finishedAt: new Date(),
+          finishedAt: now,
+          ...(row.startedAt ? { durationMs: now.getTime() - row.startedAt.getTime() } : {}),
           leaseToken: null,
           leaseUntil: null,
           attemptHistory: history,
+          ...retryPoint(start),
+          termination: crashed('ATTEMPTS_EXHAUSTED', start, row.segmentAttempt, now) as unknown as Prisma.InputJsonValue,
         },
       });
       return null;
@@ -271,6 +395,20 @@ export async function processReservedExecution(prisma: PrismaClient, job: Reserv
               },
             });
           }
+        }
+        // Primeiro segmento de uma repetição (sem checkpoint gravado): recomeça no bloco que falhou na
+        // original, com o estado anterior a ele. Estado inválido termina CRASHED (START_FAILURE).
+        let startState: ContinuationState | undefined;
+        if (!checkpoint && execution.startState !== null) {
+          // Uma repetição nunca volta a rodar do gatilho: sem checkpoint READY depois de já ter
+          // gravado checkpoints, o histórico está inconsistente e a execução quebra (START_FAILURE).
+          const written = await tx.executionCheckpoint.count({ where: { executionId: execution.id } });
+          if (written) throw new Error('INVALID_START_STATE');
+          startState = retryStartState(
+            execution.version.snapshot as unknown as Workflow,
+            execution.startState,
+            lead,
+          );
         }
         const organizationId = execution.organizationId;
         const leadId = execution.lead.id;
@@ -469,7 +607,7 @@ export async function processReservedExecution(prisma: PrismaClient, job: Reserv
           execution.version.snapshot as unknown as Workflow,
           lead,
           effects,
-          checkpoint?.state as unknown as ContinuationState | undefined,
+          (checkpoint?.state as unknown as ContinuationState | undefined) ?? startState,
         );
         await tx.executionStep.createMany({
           data: result.steps.map((step) => ({
@@ -517,10 +655,35 @@ export async function processReservedExecution(prisma: PrismaClient, job: Reserv
           where: { executionId: execution.id },
           select: { status: true },
         });
+        if (status === 'COMPLETED' && execution.retryOfId) {
+          // Repetição concluída: a original e as anteriores da cadeia que ainda não têm uma
+          // repetição bem-sucedida passam a apontar para esta.
+          const seen = new Set<string>([execution.id]);
+          let parentId: string | null = execution.retryOfId;
+          while (parentId && !seen.has(parentId)) {
+            seen.add(parentId);
+            const parent: { id: string; retryOfId: string | null; retrySuccessId: string | null } | null =
+              await tx.execution.findFirst({
+                where: { id: parentId, organizationId, workflowId: execution.workflowId },
+                select: { id: true, retryOfId: true, retrySuccessId: true },
+              });
+            if (!parent) break;
+            if (!parent.retrySuccessId)
+              await tx.execution.update({ where: { id: parent.id }, data: { retrySuccessId: execution.id } });
+            parentId = parent.retryOfId;
+          }
+        }
         return tx.execution.update({
           where: { id: execution.id },
           data: {
             status,
+            // Ponto de repetição: o bloco que falhou e o estado anterior a ele.
+            ...(status === 'FAILED' && result.failure
+              ? {
+                  failedNodeId: result.failure.nodeId,
+                  retryState: JSON.parse(JSON.stringify(result.failure.state)) as Prisma.InputJsonValue,
+                }
+              : {}),
             finishedAt: result.status === 'suspended' ? null : new Date(),
             durationMs: Date.now() - execution.startedAt!.getTime(),
             leaseToken: null,
@@ -558,17 +721,26 @@ export async function processReservedExecution(prisma: PrismaClient, job: Reserv
     const current = await prisma.execution.findUnique({ where: { id: job.id } });
     if (current?.leaseToken !== job.leaseToken) return null;
     const retry = transient && current.segmentAttempt < current.maxAttempts;
-    const errorCode = checkpointWrite
-      ? 'CHECKPOINT_PERSISTENCE_FAILURE'
-      : transient
-        ? 'DATABASE_TRANSIENT_FAILURE'
-        : 'EXECUTION_CONTEXT_FAILURE';
+    // Conta, template ou gatilho indisponível: a pessoa resolve na configuração, então é FAILED com o
+    // código específico. As demais falhas fora dos blocos são do sistema: CRASHED.
+    const configuration =
+      !retry && !checkpointWrite && error instanceof Error && configurationErrors.includes(error.message);
+    const errorCode = configuration
+      ? (error as Error).message
+      : checkpointWrite
+        ? 'CHECKPOINT_PERSISTENCE_FAILURE'
+        : transient
+          ? 'DATABASE_TRANSIENT_FAILURE'
+          : 'EXECUTION_CONTEXT_FAILURE';
+    const status = retry ? 'QUEUED' : configuration ? 'FAILED' : 'CRASHED';
     return prisma.$transaction(async (tx) => {
       // Fencing also applies to recovery after a rolled-back segment.
       const locked = await tx.$queryRaw<
         Array<{ id: string }>
       >`SELECT id FROM "Execution" WHERE id=${job.id} AND "leaseToken"=${job.leaseToken} AND status='RUNNING' FOR UPDATE`;
       if (!locked.length) return null;
+      // O segmento é atômico: nada dele ficou gravado, então a repetição recomeça no início dele.
+      const start = retry ? null : await segmentStart(tx, job.id);
       await tx.executionCheckpoint.updateMany({
         where: { executionId: job.id, status: 'READY' },
         data: {
@@ -577,23 +749,30 @@ export async function processReservedExecution(prisma: PrismaClient, job: Reserv
           revision: { increment: 1 },
         },
       });
+      const now = new Date();
       return tx.execution.update({
         where: { id: job.id, leaseToken: job.leaseToken },
         data: {
-          status: retry ? 'QUEUED' : 'FAILED',
+          status,
           errorCode,
           // Lifetime attempts grow across WAIT segments; back off per segment and cap at 5 min.
           availableAt: new Date(Date.now() + Math.min(300000, 1000 * 2 ** current.segmentAttempt)),
-          finishedAt: retry ? null : new Date(),
+          finishedAt: retry ? null : now,
           leaseToken: null,
           leaseUntil: null,
-          durationMs: current.startedAt ? Date.now() - current.startedAt.getTime() : null,
+          durationMs: current.startedAt ? now.getTime() - current.startedAt.getTime() : null,
+          ...(start ? retryPoint(start) : {}),
+          ...(start && status === 'CRASHED'
+            ? {
+                termination: crashed(errorCode, start, current.segmentAttempt, now) as unknown as Prisma.InputJsonValue,
+              }
+            : {}),
           attemptHistory: (current.attemptHistory as Array<Record<string, any>>).map((item) =>
             item.attempt === current.attempt
               ? {
                   ...item,
-                  status: retry ? 'RETRY' : 'FAILED',
-                  finishedAt: new Date().toISOString(),
+                  status: retry ? 'RETRY' : status,
+                  finishedAt: now.toISOString(),
                   errorCode,
                 }
               : item,

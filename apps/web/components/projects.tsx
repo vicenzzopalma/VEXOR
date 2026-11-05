@@ -27,12 +27,19 @@ import {
   ApiError,
   type ActivationError,
   type ActivationState,
+  type ExecutionSearchResult,
   type ProjectRecord,
   type ProjectWorkflow,
 } from '@/lib/api';
 import { Button, Dialog } from './ui';
-import { ActivationSwitch } from './workflow-activation';
+import {
+  ActivationSwitch,
+  DeactivateDialog,
+  PendingRunsNotice,
+  activationBlockedReason,
+} from './workflow-activation';
 import { RunList } from './listings';
+import { stoppableTotal } from './workflow-runs';
 
 const date = (value: string) =>
   new Date(value).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
@@ -463,6 +470,9 @@ export function ProjectWorkspace({ id, initialTab = 'fluxos' }: { id: string; in
   const [busy, setBusy] = useState(false);
   const [undo, setUndo] = useState<{ id: string; revision: number }>();
   const [showArchived, setShowArchived] = useState(false);
+  // Editor confirma antes de desligar; depois de desligar, execuções que ainda podem ser paradas.
+  const [confirmDeactivate, setConfirmDeactivate] = useState<ProjectWorkflow>();
+  const [pendingRuns, setPendingRuns] = useState<{ workflow: ProjectWorkflow; count: number }>();
   const search = useRef<HTMLInputElement>(null);
   const tab = ['fluxos', 'execucoes', 'credenciais', 'descadastro'].includes(initialTab)
     ? initialTab
@@ -550,11 +560,24 @@ export function ProjectWorkspace({ id, initialTab = 'fluxos' }: { id: string; in
       setBusy(false);
     }
   };
+  /** Desativar não interrompe execuções já criadas: avisa quantas ainda podem ser paradas. */
+  const checkPendingRuns = async (workflow: ProjectWorkflow) => {
+    try {
+      const found = await api<ExecutionSearchResult>(
+        `/projects/${id}/executions/search?workflowId=${encodeURIComponent(workflow.id)}`,
+      );
+      const count = stoppableTotal(found.stoppable);
+      setPendingRuns(count > 0 ? { workflow, count } : undefined);
+    } catch {
+      setPendingRuns(undefined);
+    }
+  };
   /** Interruptor "Ativo" da lista: mesma rota do editor, com a revisão da linha. */
   const toggleActive = async (workflow: ProjectWorkflow) => {
     if (busy) return;
     setBusy(true);
     setError('');
+    setConfirmDeactivate(undefined);
     const next = !((workflow.active ?? true) && workflow.versions > 0);
     const apply = (state: ActivationState) =>
       setFlows((rows) =>
@@ -570,12 +593,13 @@ export function ProjectWorkspace({ id, initialTab = 'fluxos' }: { id: string; in
         ),
       );
     try {
-      apply(
-        await api<ActivationState>(`/workflows/${workflow.id}/${next ? 'activate' : 'deactivate'}`, {
-          method: 'POST',
-          body: JSON.stringify({ activationRevision: workflow.activationRevision }),
-        }),
-      );
+      const state = await api<ActivationState>(`/workflows/${workflow.id}/${next ? 'activate' : 'deactivate'}`, {
+        method: 'POST',
+        body: JSON.stringify({ activationRevision: workflow.activationRevision }),
+      });
+      apply(state);
+      if (state.active) setPendingRuns((current) => (current?.workflow.id === workflow.id ? undefined : current));
+      else void checkPendingRuns(workflow);
     } catch (e) {
       const state = e instanceof ApiError ? (e.body.workflow as ActivationState | undefined) : undefined;
       if (state) apply(state);
@@ -586,7 +610,8 @@ export function ProjectWorkspace({ id, initialTab = 'fluxos' }: { id: string; in
           ? 'A API em execução ainda não oferece ativar ou desativar fluxos. Reinicie a API depois de aplicar a migração 20.'
           : (e as Error).message;
       setError(saved ? `${workflow.name}: ${saved.message} ${saved.action}` : `${workflow.name}: ${message}`);
-      if (e instanceof ApiError && e.status === 409) await reload();
+      // Conflito de revisão ou papel que mudou (só o proprietário religa): recarrega a lista e o papel.
+      if (e instanceof ApiError && (e.status === 409 || e.body.code === 'ACTIVATION_OWNER_ONLY')) await reload();
     } finally {
       setBusy(false);
     }
@@ -706,6 +731,19 @@ export function ProjectWorkspace({ id, initialTab = 'fluxos' }: { id: string; in
                     </Button>
                   </div>
                 )}
+                {pendingRuns && (
+                  <PendingRunsNotice
+                    count={pendingRuns.count}
+                    subject={`“${pendingRuns.workflow.name}”`}
+                    action={
+                      <Link className="btn" href={`/editor/${pendingRuns.workflow.id}?view=runs`}>
+                        Ver execuções do fluxo
+                        <ArrowRight size={14} aria-hidden="true" />
+                      </Link>
+                    }
+                    onDismiss={() => setPendingRuns(undefined)}
+                  />
+                )}
                 {visible.length ? (
                   <div className="project-flows">
                     {visible.map((f) => (
@@ -732,13 +770,20 @@ export function ProjectWorkspace({ id, initialTab = 'fluxos' }: { id: string; in
                               on={(f.active ?? true) && f.versions > 0}
                               busy={busy}
                               disabledReason={
-                                !canEdit
-                                  ? 'Somente proprietário ou editor pode ativar ou desativar.'
-                                  : !f.versions
-                                    ? 'Publique uma versão para ativar este fluxo.'
-                                    : undefined
+                                project.archivedAt
+                                  ? 'Projeto arquivado: restaure o projeto antes de ativar.'
+                                  : activationBlockedReason({
+                                      role,
+                                      archived: false,
+                                      published: f.versions > 0,
+                                      on: (f.active ?? true) && f.versions > 0,
+                                    })
                               }
-                              onToggle={() => void toggleActive(f)}
+                              onToggle={() => {
+                                // O editor confirma antes de desligar: depois, só o proprietário religa.
+                                if (role === 'editor' && (f.active ?? true) && f.versions > 0) setConfirmDeactivate(f);
+                                else void toggleActive(f);
+                              }}
                             />
                           )}
                           {f.activationError && !f.active && (
@@ -948,6 +993,14 @@ export function ProjectWorkspace({ id, initialTab = 'fluxos' }: { id: string; in
             </div>
           </form>
         </Dialog>
+      )}
+      {confirmDeactivate && (
+        <DeactivateDialog
+          name={confirmDeactivate.name}
+          busy={busy}
+          onConfirm={() => void toggleActive(confirmDeactivate)}
+          onClose={() => setConfirmDeactivate(undefined)}
+        />
       )}
     </main>
   );

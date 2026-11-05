@@ -82,7 +82,7 @@ export class ProjectController {
   }
   @Get('projects/:id/executions') async executions(@Param('id') id: string, @Req() req: AuthorizedRequest) {
     await this.projects.get(id, req.access.organizationId);
-    return this.workflows.listExecutions(req.access.organizationId, undefined, id);
+    return this.workflows.listExecutions(req.access.organizationId, req.access.role, undefined, id);
   }
   @Get('projects/:id/executions/search') async searchExecutions(
     @Param('id') id: string,
@@ -92,6 +92,7 @@ export class ProjectController {
     await this.projects.get(id, req.access.organizationId);
     return this.workflows.searchExecutions(
       req.access.organizationId,
+      req.access.role,
       id,
       parse(executionSearchSchema, query),
     );

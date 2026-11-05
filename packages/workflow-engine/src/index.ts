@@ -272,13 +272,75 @@ export function createProductionEffects(handlers: ProductionEffectHandlers = {})
   };
 }
 
+/** Variáveis (`lead.campo`, `steps.<id>.campo`) usadas pelos blocos que ainda não rodaram. */
+function pendingVariables(workflow: Workflow, visited: ReadonlySet<string>) {
+  return new Set(
+    workflow.nodes
+      .filter((n) => !visited.has(n.id))
+      .flatMap((n) =>
+        Object.values(n.config)
+          .filter((value): value is string => typeof value === 'string')
+          .flatMap((value) =>
+            templateParts(value)
+              .filter((part) => part.kind === 'variable')
+              .map((part) => part.value),
+          ),
+      ),
+  );
+}
+
+/**
+ * Estado mínimo para continuar em `nextNodeId` (espera durável e ponto de repetição): só os campos
+ * do lead e as saídas que os blocos ainda não executados usam em variáveis.
+ */
+function continuationState(
+  workflow: Workflow,
+  lead: Lead,
+  outputs: Record<string, unknown>,
+  visited: ReadonlySet<string>,
+  nextNodeId: string | null,
+  assignedTo: string | undefined,
+): ContinuationState {
+  const needed = pendingVariables(workflow, visited);
+  const continuationLead = { ...lead };
+  if (!needed.has('lead.message')) delete continuationLead.message;
+  if (!needed.has('lead.phone')) delete continuationLead.phone;
+  const safeOutputs = Object.fromEntries(
+    Object.entries(outputs).map(([key, value]) => {
+      const type = workflow.nodes.find((n) => n.id === key)?.type ?? '';
+      return [
+        key,
+        Object.fromEntries(
+          Object.entries(value as Record<string, unknown>).filter(
+            ([field]) =>
+              Object.hasOwn(stepVariables[type] ?? {}, field) && needed.has(`steps.${key}.${field}`),
+          ),
+        ),
+      ];
+    }),
+  );
+  return {
+    lead: continuationLead,
+    outputs: safeOutputs,
+    visited: [...visited],
+    nextNodeId,
+    ...(assignedTo ? { assignedTo } : {}),
+  };
+}
+
+/** Falha de um bloco numa execução real: o bloco e o estado anterior a ele (ponto de repetição). */
+export interface FailurePoint {
+  nodeId: string;
+  state: ContinuationState;
+}
+
 // The definitive worker calls this interpreter with real effect adapters.
 // Branch decisions and traversal live here, independently of effects and UI.
 export async function interpretWorkflow(
   workflow: Workflow,
   rawLead: Lead,
   effects: EffectAdapter,
-  durable?: { state?: ContinuationState; suspended?: Suspension },
+  durable?: { state?: ContinuationState; suspended?: Suspension; failed?: FailurePoint },
   options: { targetNodeId?: string } = {},
 ): Promise<StepLog[]> {
   const target = options.targetNodeId;
@@ -307,6 +369,8 @@ export async function interpretWorkflow(
     // O lead seguiu um ramo que não leva ao bloco escolhido: o teste parcial termina aqui.
     if (scope && !scope.has(id)) break;
     if (visited.has(id)) throw new Error('Ciclo detectado.');
+    // Estado anterior ao bloco: se ele falhar numa execução real, a repetição recomeça daqui.
+    const before = durable ? { lead: { ...lead }, assignedTo, visited: new Set(visited) } : undefined;
     visited.add(id);
     const node = workflow.nodes.find((n) => n.id === id)!;
     const start = performance.now();
@@ -314,47 +378,11 @@ export async function interpretWorkflow(
       if (durable && node.type === 'wait') {
         const schedule = waitSchedule(node.config);
         const nextNodeId = workflow.edges.find((e) => e.source === node.id)?.target ?? null;
-        const needed = new Set(
-          workflow.nodes
-            .filter((n) => !visited.has(n.id))
-            .flatMap((n) =>
-              Object.values(n.config)
-                .filter((value): value is string => typeof value === 'string')
-                .flatMap((value) =>
-                  templateParts(value)
-                    .filter((part) => part.kind === 'variable')
-                    .map((part) => part.value),
-                ),
-            ),
-        );
-        const continuationLead = { ...lead };
-        if (!needed.has('lead.message')) delete continuationLead.message;
-        if (!needed.has('lead.phone')) delete continuationLead.phone;
-        const safeOutputs = Object.fromEntries(
-          Object.entries(outputs).map(([key, value]) => {
-            const type = workflow.nodes.find((n) => n.id === key)?.type ?? '';
-            return [
-              key,
-              Object.fromEntries(
-                Object.entries(value as Record<string, unknown>).filter(
-                  ([field]) =>
-                    Object.hasOwn(stepVariables[type] ?? {}, field) && needed.has(`steps.${key}.${field}`),
-                ),
-              ),
-            ];
-          }),
-        );
         durable.suspended = {
           ...schedule,
           nodeId: node.id,
           nextNodeId,
-          state: {
-            lead: continuationLead,
-            outputs: safeOutputs,
-            visited: [...visited],
-            nextNodeId,
-            ...(assignedTo ? { assignedTo } : {}),
-          },
+          state: continuationState(workflow, lead, outputs, visited, nextNodeId, assignedTo),
         };
         steps.push({
           nodeId: node.id,
@@ -418,6 +446,22 @@ export async function interpretWorkflow(
         message: code ? actionErrors[code] : 'A configuração deste bloco não pôde ser executada.',
         durationMs: Math.max(1, Math.round(performance.now() - start)),
       });
+      if (durable && before) {
+        // O bloco que falhou fica fora de `visited` (senão a retomada acusa ciclo) e roda de novo;
+        // as saídas e variáveis guardadas são só as que ele e os blocos seguintes usam.
+        const previousOutputs = Object.fromEntries(Object.entries(outputs).filter(([key]) => key !== node.id));
+        durable.failed = {
+          nodeId: node.id,
+          state: continuationState(
+            workflow,
+            before.lead,
+            previousOutputs,
+            before.visited,
+            node.id,
+            before.assignedTo,
+          ),
+        };
+      }
       break;
     }
   }
@@ -521,7 +565,7 @@ export async function executeDurableSegment(
   effects: EffectAdapter,
   state?: ContinuationState,
 ) {
-  const durable: { state?: ContinuationState; suspended?: Suspension } = { state };
+  const durable: { state?: ContinuationState; suspended?: Suspension; failed?: FailurePoint } = { state };
   const steps = await interpretWorkflow(workflow, lead, effects, durable);
   return {
     status: durable.suspended
@@ -531,5 +575,7 @@ export async function executeDurableSegment(
         : ('success' as const),
     steps,
     suspension: durable.suspended,
+    /** Bloco que falhou e o estado anterior a ele (ponto de repetição). */
+    failure: durable.failed,
   };
 }

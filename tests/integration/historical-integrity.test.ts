@@ -346,7 +346,7 @@ describe('Fase 5.2 — Integridade Histórica e Preservação de Versões', () =
     const parsed = JSON.parse(output.trim());
     expect(parsed).toMatchObject({
       database: 'eimax_phase52_migration_replay',
-      migrations: 20,
+      migrations: 21,
       schemaDiffEmpty: true,
       applicationDatabaseReset: false,
     });

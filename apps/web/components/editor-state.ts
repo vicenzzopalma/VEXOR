@@ -163,6 +163,14 @@ export function useEditorState(id: string) {
     window.addEventListener('beforeunload', unload);
     return () => window.removeEventListener('beforeunload', unload);
   }, []);
+  /** Recarrega o papel da sessão (por exemplo, depois de um 403 porque o papel mudou). */
+  const refreshRole = useCallback(
+    () =>
+      api<{ role: string }>('/me')
+        .then((me) => setRole(me.role))
+        .catch(() => {}),
+    [],
+  );
   return {
     flow,
     project,
@@ -180,6 +188,7 @@ export function useEditorState(id: string) {
     versions,
     setVersions,
     role,
+    refreshRole,
     activation,
     setActivation,
   };

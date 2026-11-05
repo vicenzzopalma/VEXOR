@@ -9,7 +9,25 @@ import {
 import { Prisma, PrismaClient } from '@prisma/client';
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
-import { createSdrTemplate, triggerTypes, validateWorkflow, type Workflow } from '@eimax/workflow-schema';
+import {
+  createSdrTemplate,
+  isRetryableStatus,
+  isStoppableStatus,
+  triggerTypes,
+  validateWorkflow,
+  type ExecutionCheckpointRecord,
+  type ExecutionDetail,
+  type ExecutionLink,
+  type ExecutionListItem,
+  type ExecutionSearchResult,
+  type ExecutionStepRecord,
+  type ExecutionTermination,
+  type RetryExecutionResult,
+  type RetryMode,
+  type StopExecutionResult,
+  type StopExecutionsResult,
+  type Workflow,
+} from '@eimax/workflow-schema';
 import {
   partialIssues,
   reachableFromTrigger,
@@ -25,11 +43,192 @@ import {
   saveSchema,
   simulateSchema,
   executionSearchSchema,
+  stopManySchema,
+  type Access,
 } from './contracts';
 import { processWorkflowExecution } from './runner';
-import { validateConnections, resumeDueExecution, WorkflowInactiveError } from '@eimax/workflow-runtime';
+import {
+  ExecutionControlError,
+  retryAvailability,
+  retryExecution,
+  stopExecution,
+  stopExecutions,
+  validateConnections,
+  resumeDueExecution,
+  WorkflowInactiveError,
+} from '@eimax/workflow-runtime';
 import { equalSecret, verifySignature } from '@eimax/connectors';
 import { encryptCpf, hashPassword, MemoryRateLimiter, validCpf, verifyPassword } from '../common/security';
+
+/** Proprietário e editor param e repetem execuções; o leitor só consulta. */
+const canControl = (role: string) => role === 'owner' || role === 'editor';
+const iso = (value: Date) => value.toISOString();
+const isoOrNull = (value: Date | null) => (value ? value.toISOString() : null);
+
+/**
+ * Campos de execução que saem pela API. `eventData`, `retryState`, `startState` e, nos envios,
+ * `payload` e `deliveryToken` nunca são lidos aqui.
+ */
+const executionListSelect = {
+  id: true,
+  workflowId: true,
+  versionId: true,
+  leadId: true,
+  eventKey: true,
+  status: true,
+  attempt: true,
+  errorCode: true,
+  attemptHistory: true,
+  durationMs: true,
+  result: true,
+  createdAt: true,
+  startedAt: true,
+  finishedAt: true,
+  failedNodeId: true,
+  retryOfId: true,
+  retryMode: true,
+  retrySuccessId: true,
+  termination: true,
+  checkpoints: {
+    orderBy: { suspendedAt: 'asc' },
+    select: {
+      id: true,
+      nodeId: true,
+      nextNodeId: true,
+      versionId: true,
+      resumeAt: true,
+      expiresAt: true,
+      status: true,
+      suspendedAt: true,
+      resumedAt: true,
+      consumedAt: true,
+      recoveryError: true,
+    },
+  },
+  steps: {
+    orderBy: { createdAt: 'asc' },
+    select: {
+      id: true,
+      nodeId: true,
+      nodeType: true,
+      name: true,
+      status: true,
+      input: true,
+      output: true,
+      durationMs: true,
+      message: true,
+      createdAt: true,
+    },
+  },
+  lead: {
+    select: {
+      id: true,
+      name: true,
+      company: true,
+      status: true,
+      tags: true,
+      assignedMembership: { select: { displayName: true } },
+    },
+  },
+  notifications: {
+    orderBy: { createdAt: 'asc' },
+    select: {
+      id: true,
+      channel: true,
+      recipient: true,
+      title: true,
+      message: true,
+      status: true,
+      errorCode: true,
+      nodeId: true,
+      createdAt: true,
+    },
+  },
+  workflow: { select: { active: true, archivedAt: true } },
+} as const satisfies Prisma.ExecutionSelect;
+type ExecutionListRow = Prisma.ExecutionGetPayload<{ select: typeof executionListSelect }>;
+
+/** Item de lista e de busca, igual em todas as rotas (`ExecutionListItem`, datas em ISO). */
+function executionListItem(r: ExecutionListRow, role: string): ExecutionListItem {
+  return {
+    id: r.id,
+    workflowId: r.workflowId,
+    eventKey: r.eventKey,
+    status: r.status,
+    attempt: r.attempt,
+    versionId: r.versionId,
+    errorCode: r.errorCode,
+    attemptHistory: r.attemptHistory,
+    durationMs: r.durationMs,
+    result: r.result,
+    createdAt: iso(r.createdAt),
+    startedAt: isoOrNull(r.startedAt),
+    finishedAt: isoOrNull(r.finishedAt),
+    stepsCount: r.steps.length,
+    leadSummary: r.lead
+      ? {
+          id: r.lead.id,
+          name: r.lead.name,
+          company: r.lead.company,
+          status: r.lead.status,
+          assignedTo: r.lead.assignedMembership?.displayName ?? null,
+          tags: r.lead.tags,
+        }
+      : null,
+    steps: r.steps.map((s) => ({
+      ...s,
+      status: s.status as ExecutionStepRecord['status'],
+      createdAt: iso(s.createdAt),
+    })),
+    notifications: r.notifications.map((n) => ({ ...n, createdAt: iso(n.createdAt) })),
+    checkpoints: r.checkpoints.map((c) => ({
+      ...c,
+      status: c.status as ExecutionCheckpointRecord['status'],
+      resumeAt: iso(c.resumeAt),
+      expiresAt: isoOrNull(c.expiresAt),
+      suspendedAt: iso(c.suspendedAt),
+      resumedAt: isoOrNull(c.resumedAt),
+      consumedAt: isoOrNull(c.consumedAt),
+    })),
+    failedNodeId: r.failedNodeId,
+    retryOfId: r.retryOfId,
+    retryMode: r.retryMode as RetryMode | null,
+    retrySuccessId: r.retrySuccessId,
+    termination: r.termination as ExecutionTermination | null,
+    canStop: canControl(role) && isStoppableStatus(r.status),
+    // Checagem rápida para a lista; o detalhe e o POST conferem todas as regras.
+    canRetry:
+      canControl(role) &&
+      isRetryableStatus(r.status) &&
+      !!r.failedNodeId &&
+      !!r.leadId &&
+      !r.retrySuccessId &&
+      r.workflow.active &&
+      !r.workflow.archivedAt,
+  };
+}
+
+const executionLink = (r: {
+  id: string;
+  status: ExecutionListItem['status'];
+  createdAt: Date;
+  retryMode: string | null;
+}): ExecutionLink => ({
+  id: r.id,
+  status: r.status,
+  createdAt: iso(r.createdAt),
+  retryMode: r.retryMode as RetryMode | null,
+});
+
+/** Recusa de parar ou repetir em HTTP: 404 sem código, 400 como `execute`, 409 com `{message, code, ...}`. */
+function controlError(error: unknown): never {
+  if (error instanceof ExecutionControlError) {
+    if (error.code === 'EXECUTION_NOT_FOUND') throw new NotFoundException('Execução não encontrada.');
+    if (error.code === 'RETRY_VALIDATION') throw new BadRequestException(error.message);
+    throw new ConflictException({ message: error.message, code: error.code, ...error.details });
+  }
+  throw error;
+}
 
 /** Erro de ativação salvo no fluxo e mostrado no cabeçalho do editor. */
 export type ActivationError = {
@@ -499,23 +698,37 @@ export class WorkflowService {
     };
   }
 
-  async listExecutions(organizationId: string, workflowId?: string, projectId?: string) {
-    return this.fetchExecutions(
-      {
+  /** Listas antigas (até 50, mais novas primeiro). O editor consulta a do fluxo a cada 2 s. */
+  async listExecutions(
+    organizationId: string,
+    role: string,
+    workflowId?: string,
+    projectId?: string,
+  ): Promise<ExecutionListItem[]> {
+    const rows = await this.db.execution.findMany({
+      where: {
         organizationId,
         ...(workflowId ? { workflowId } : {}),
         ...(projectId ? { workflow: { projectId } } : {}),
       },
-      50,
-      0,
-    );
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: 50,
+      select: executionListSelect,
+    });
+    return rows.map((row) => executionListItem(row, role));
   }
 
+  /**
+   * Busca paginada: em andamento primeiro (RUNNING, depois QUEUED, cada grupo por criação e id
+   * decrescentes), depois o resto pela mesma ordem. Cada grupo é paginado com skip/take, então as
+   * páginas não repetem linhas; a leitura acontece num só instantâneo (REPEATABLE READ).
+   */
   async searchExecutions(
     organizationId: string,
+    role: string,
     projectId: string | undefined,
     input: z.input<typeof executionSearchSchema>,
-  ) {
+  ): Promise<ExecutionSearchResult> {
     const where: Prisma.ExecutionWhereInput = {
       organizationId,
       ...(projectId ? { workflow: { projectId } } : {}),
@@ -532,115 +745,91 @@ export class WorkflowService {
     };
     const pageSize = 20;
     const page = input.page ?? 1;
-    const [items, total] = await Promise.all([
-      this.fetchExecutions(where, pageSize, (page - 1) * pageSize),
-      this.db.execution.count({ where }),
-    ]);
-    return { items, total, page, pageSize };
-  }
-
-  private async fetchExecutions(where: Prisma.ExecutionWhereInput, take: number, skip: number) {
-    const rows = await this.db.execution.findMany({
-      where,
-      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      take,
-      skip,
-      include: {
-        checkpoints: {
-          orderBy: { suspendedAt: 'asc' },
-          select: {
-            id: true,
-            nodeId: true,
-            nextNodeId: true,
-            versionId: true,
-            resumeAt: true,
-            expiresAt: true,
-            status: true,
-            suspendedAt: true,
-            resumedAt: true,
-            consumedAt: true,
-            recoveryError: true,
-          },
-        },
-        steps: { orderBy: { createdAt: 'asc' } },
-        lead: {
-          include: { assignedMembership: true },
-        },
-        notifications: true,
-      },
-    });
-    return rows.map((r) => ({
-      id: r.id,
-      workflowId: r.workflowId,
-      eventKey: r.eventKey,
-      status: r.status,
-      attempt: r.attempt,
-      checkpoints: r.checkpoints,
-      versionId: r.versionId,
-      errorCode: r.errorCode,
-      attemptHistory: r.attemptHistory,
-      durationMs: r.durationMs,
-      result: r.result,
-      createdAt: r.createdAt,
-      finishedAt: r.finishedAt,
-      stepsCount: r.steps.length,
-      leadSummary: r.lead
-        ? {
-            id: r.lead.id,
-            name: r.lead.name,
-            company: r.lead.company,
-            status: r.lead.status,
-            assignedTo: r.lead.assignedMembership?.displayName ?? null,
-            tags: r.lead.tags,
+    const groups: Prisma.ExecutionWhereInput[] = [
+      { AND: [where, { status: 'RUNNING' }] },
+      { AND: [where, { status: 'QUEUED' }] },
+      { AND: [where, { status: { notIn: ['RUNNING', 'QUEUED'] } }] },
+    ];
+    return this.db.$transaction(
+      async (tx) => {
+        const [running, queued, rest, suspended] = await Promise.all([
+          ...groups.map((group) => tx.execution.count({ where: group })),
+          tx.execution.count({ where: { AND: [where, { status: 'SUSPENDED' }] } }),
+        ]);
+        const counts = [running, queued, rest];
+        let offset = (page - 1) * pageSize;
+        let remaining = pageSize;
+        const items: ExecutionListItem[] = [];
+        for (const [index, group] of groups.entries()) {
+          if (!remaining) break;
+          if (offset >= counts[index]) {
+            offset -= counts[index];
+            continue;
           }
-        : null,
-      steps: r.steps,
-      notifications: r.notifications,
-    }));
+          const rows = await tx.execution.findMany({
+            where: group,
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            skip: offset,
+            take: remaining,
+            select: executionListSelect,
+          });
+          items.push(...rows.map((row) => executionListItem(row, role)));
+          remaining -= rows.length;
+          offset = 0;
+        }
+        return {
+          items,
+          total: running + queued + rest,
+          page,
+          pageSize,
+          inProgressCount: running + queued,
+          stoppable: { QUEUED: queued, RUNNING: running, SUSPENDED: suspended },
+        };
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, timeout: 15000, maxWait: 5000 },
+    );
   }
 
-  async getExecution(id: string, organizationId: string) {
+  /** Detalhe: item de lista, lead (e-mail mascarado), fluxo, versão, repetições e se dá para repetir. */
+  async getExecution(id: string, organizationId: string, role: string): Promise<ExecutionDetail> {
     const row = await this.db.execution.findFirst({
       where: { id, organizationId },
-      include: {
-        checkpoints: {
-          orderBy: { suspendedAt: 'asc' },
+      select: {
+        ...executionListSelect,
+        organizationId: true,
+        lead: {
           select: {
             id: true,
-            nodeId: true,
-            nextNodeId: true,
-            versionId: true,
-            resumeAt: true,
-            expiresAt: true,
+            name: true,
+            company: true,
+            email: true,
+            budget: true,
+            score: true,
             status: true,
-            suspendedAt: true,
-            resumedAt: true,
-            consumedAt: true,
-            recoveryError: true,
+            tags: true,
+            assignedMembership: { select: { displayName: true } },
           },
         },
-        steps: { orderBy: { createdAt: 'asc' } },
-        lead: {
-          include: { assignedMembership: true },
+        workflow: { select: { id: true, draft: true, active: true, archivedAt: true } },
+        version: { select: { id: true, number: true, snapshot: true } },
+        retryOf: { select: { id: true, status: true, createdAt: true, retryMode: true } },
+        retries: {
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          take: 20,
+          select: { id: true, status: true, createdAt: true, retryMode: true },
         },
-        notifications: true,
       },
     });
     if (!row) throw new NotFoundException('Execução não encontrada.');
+    // `retryState` não sai pela API: só se ele existe (recomeçar no bloco ou no gatilho).
+    const point = await this.db.execution.findFirst({
+      where: { id, organizationId, retryState: { not: Prisma.AnyNull } },
+      select: { id: true },
+    });
+    const snapshot = row.version?.snapshot as unknown as Workflow | undefined;
+    const item = executionListItem(row, role);
     return {
-      id: row.id,
-      workflowId: row.workflowId,
-      eventKey: row.eventKey,
-      status: row.status,
-      attempt: row.attempt,
-      checkpoints: row.checkpoints,
-      versionId: row.versionId,
-      errorCode: row.errorCode,
-      attemptHistory: row.attemptHistory,
-      durationMs: row.durationMs,
-      result: row.result,
-      createdAt: row.createdAt,
-      finishedAt: row.finishedAt,
+      ...item,
       lead: row.lead
         ? {
             id: row.lead.id,
@@ -654,16 +843,110 @@ export class WorkflowService {
             tags: row.lead.tags,
           }
         : null,
-      steps: row.steps,
-      notifications: row.notifications,
+      workflow: {
+        id: row.workflow.id,
+        name: (row.workflow.draft as unknown as Workflow).name,
+        active: row.workflow.active,
+        archived: !!row.workflow.archivedAt,
+      },
+      version: row.version ? { id: row.version.id, number: row.version.number } : null,
+      failedNodeName: row.failedNodeId
+        ? (snapshot?.nodes?.find((n) => n.id === row.failedNodeId)?.name ?? null)
+        : null,
+      retryFromStart: !!row.failedNodeId && !point,
+      retryOf: row.retryOf ? executionLink(row.retryOf) : null,
+      retries: row.retries.map(executionLink),
+      retry: await retryAvailability(
+        this.db,
+        {
+          id: row.id,
+          organizationId: row.organizationId,
+          workflowId: row.workflowId,
+          status: row.status,
+          versionId: row.versionId,
+          leadId: row.leadId,
+          failedNodeId: row.failedNodeId,
+          retrySuccessId: row.retrySuccessId,
+          errorCode: row.errorCode,
+        },
+        role,
+      ),
     };
   }
 
-  async resumeExecution(id: string, organizationId: string) {
-    await this.getExecution(id, organizationId);
+  async resumeExecution(id: string, organizationId: string, role: string) {
+    await this.getExecution(id, organizationId, role);
     const result = await resumeDueExecution(this.db, { executionId: id, organizationId });
     if (!result) throw new ConflictException('A execução não está aguardando uma retomada vencida.');
-    return this.getExecution(id, organizationId);
+    return this.getExecution(id, organizationId, role);
+  }
+
+  private async executionItem(id: string, organizationId: string, role: string) {
+    const row = await this.db.execution.findFirstOrThrow({
+      where: { id, organizationId },
+      select: executionListSelect,
+    });
+    return executionListItem(row, role);
+  }
+
+  /** Para uma execução (espera o segmento em andamento gravar, até ~25 s). */
+  async stopExecution(id: string, access: Access): Promise<StopExecutionResult> {
+    try {
+      const result = await stopExecution(this.db, {
+        organizationId: access.organizationId,
+        executionId: id,
+        by: { membershipId: access.membershipId ?? null, name: access.displayName ?? 'Pessoa da organização' },
+        reason: 'manual',
+      });
+      return {
+        execution: await this.executionItem(id, access.organizationId, access.role),
+        alreadyStopped: result.alreadyStopped,
+        canceledDeliveries: result.canceledDeliveries,
+      };
+    } catch (error) {
+      controlError(error);
+    }
+  }
+
+  /** Para em lote as execuções paráveis que casam com o filtro (até 200 por chamada). */
+  async stopExecutions(access: Access, input: z.infer<typeof stopManySchema>): Promise<StopExecutionsResult> {
+    if (input.projectId) {
+      const project = await this.db.project.findFirst({
+        where: { id: input.projectId, organizationId: access.organizationId },
+        select: { id: true },
+      });
+      if (!project) throw new NotFoundException('Projeto não encontrado. Volte à lista de projetos.');
+    }
+    try {
+      return await stopExecutions(this.db, {
+        organizationId: access.organizationId,
+        statuses: input.statuses,
+        projectId: input.projectId,
+        workflowId: input.workflowId,
+        from: input.from,
+        until: input.until,
+        by: { membershipId: access.membershipId ?? null, name: access.displayName ?? 'Pessoa da organização' },
+      });
+    } catch (error) {
+      controlError(error);
+    }
+  }
+
+  /** Repete a partir do bloco que falhou; a nova execução entra na fila (não espera terminar). */
+  async retryExecution(id: string, access: Access, mode: RetryMode): Promise<RetryExecutionResult> {
+    try {
+      const result = await retryExecution(this.db, {
+        organizationId: access.organizationId,
+        executionId: id,
+        mode,
+      });
+      return {
+        execution: await this.executionItem(result.execution.id, access.organizationId, access.role),
+        original: executionLink(result.original),
+      };
+    } catch (error) {
+      controlError(error);
+    }
   }
 
   async listLeads(organizationId: string, workflowId?: string, status?: string) {
@@ -723,9 +1006,11 @@ export class WorkflowService {
             role: true,
           },
         },
+        // Estado de repetição, carga e token de entrega nunca saem pela API.
         executions: {
           orderBy: { createdAt: 'desc' },
           take: 10,
+          omit: { retryState: true, startState: true },
           include: {
             steps: { orderBy: { createdAt: 'asc' } },
           },
@@ -733,6 +1018,7 @@ export class WorkflowService {
         notifications: {
           orderBy: { createdAt: 'desc' },
           take: 20,
+          omit: { payload: true, deliveryToken: true },
         },
       },
     });
@@ -826,6 +1112,8 @@ export class WorkflowService {
       },
       orderBy: { createdAt: 'desc' },
       take: 50,
+      // A carga do envio e o token de entrega nunca saem pela API.
+      omit: { payload: true, deliveryToken: true },
       include: {
         lead: {
           select: { id: true, name: true, company: true, status: true },

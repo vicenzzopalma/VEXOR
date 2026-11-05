@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Body,
   Controller,
+  ForbiddenException,
   Get,
   Headers,
   Inject,
@@ -32,9 +33,12 @@ import {
   registerSchema,
   revisionSchema,
   activationSchema,
+  retrySchema,
   Roles,
   saveSchema,
   simulateSchema,
+  stopManySchema,
+  stopOneSchema,
   type AuthorizedRequest,
 } from './contracts';
 
@@ -125,9 +129,17 @@ export class WorkflowController {
   }
 
   // Ativo/inativo: fluxo inativo não é disparado por nenhum gatilho; ativar valida a versão publicada.
+  // Decisão do dono: só o proprietário reativa (o editor pode desativar). O leitor recebe o 403 genérico
+  // do guard; o editor recebe este 403 antes de qualquer leitura, sem mudar `activationRevision`.
   @Post('workflows/:id/activate')
   @Roles('owner', 'editor')
   activate(@Param('id') id: string, @Body() body: unknown, @Req() req: AuthorizedRequest) {
+    if (req.access.role !== 'owner')
+      throw new ForbiddenException({
+        message:
+          'Só o proprietário pode ativar um fluxo desativado. Peça ao proprietário da organização para ativá-lo.',
+        code: 'ACTIVATION_OWNER_ONLY',
+      });
     return this.workflows.setActive(id, req.access.organizationId, parse(activationSchema, body).activationRevision, true);
   }
 
@@ -191,32 +203,53 @@ export class WorkflowController {
   @Get('workflows/:id/executions')
   async workflowExecutions(@Param('id') id: string, @Req() req: AuthorizedRequest) {
     await this.workflows.get(id, req.access.organizationId);
-    return this.workflows.listExecutions(req.access.organizationId, id);
+    return this.workflows.listExecutions(req.access.organizationId, req.access.role, id);
   }
 
   @Get('executions')
   allExecutions(@Req() req: AuthorizedRequest) {
-    return this.workflows.listExecutions(req.access.organizationId);
+    return this.workflows.listExecutions(req.access.organizationId, req.access.role);
   }
 
   @Get('executions/search')
   searchExecutions(@Req() req: AuthorizedRequest, @Query() query: unknown) {
     return this.workflows.searchExecutions(
       req.access.organizationId,
+      req.access.role,
       undefined,
       parse(executionSearchSchema, query),
     );
   }
 
+  // Parar em lote: estados paráveis com os filtros da busca, até 200 por chamada.
+  @Post('executions/stop')
+  @Roles('owner', 'editor')
+  stopExecutions(@Body() body: unknown, @Req() req: AuthorizedRequest) {
+    return this.workflows.stopExecutions(req.access, parse(stopManySchema, body));
+  }
+
   @Get('executions/:id')
   executionDetail(@Param('id') id: string, @Req() req: AuthorizedRequest) {
-    return this.workflows.getExecution(id, req.access.organizationId);
+    return this.workflows.getExecution(id, req.access.organizationId, req.access.role);
   }
 
   @Post('executions/:id/resume')
   @Roles('owner', 'editor')
   resumeExecution(@Param('id') id: string, @Req() req: AuthorizedRequest) {
-    return this.workflows.resumeExecution(id, req.access.organizationId);
+    return this.workflows.resumeExecution(id, req.access.organizationId, req.access.role);
+  }
+
+  @Post('executions/:id/stop')
+  @Roles('owner', 'editor')
+  stopExecution(@Param('id') id: string, @Body() body: unknown, @Req() req: AuthorizedRequest) {
+    parse(stopOneSchema, body);
+    return this.workflows.stopExecution(id, req.access);
+  }
+
+  @Post('executions/:id/retry')
+  @Roles('owner', 'editor')
+  retryExecution(@Param('id') id: string, @Body() body: unknown, @Req() req: AuthorizedRequest) {
+    return this.workflows.retryExecution(id, req.access, parse(retrySchema, body).mode);
   }
 
   // --- Lead Management (Phase 2 & Real Cycle) ---

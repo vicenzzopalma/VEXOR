@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { isAllowedVariable, stepVariables, templateParts } from './variables';
 export * from './variables';
+export * from './executions';
 
 export const blockTypes = [
   'lead.created',

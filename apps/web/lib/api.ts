@@ -1,4 +1,21 @@
-import type { Workflow, SimulationResult } from '@eimax/workflow-schema';
+import type { ExecutionListItem, Workflow, SimulationResult } from '@eimax/workflow-schema';
+// Contrato das execuções gerado pela API (pacote compartilhado); a web não mantém cópias locais.
+export type {
+  ExecutionCheckpointRecord,
+  ExecutionDetail,
+  ExecutionLink,
+  ExecutionSearchResult,
+  ExecutionStatus,
+  ExecutionStepRecord,
+  ExecutionTermination,
+  RetryExecutionResult,
+  RetryMode,
+  RetryOption,
+  StopExecutionResult,
+  StopExecutionsRequest,
+  StopExecutionsResult,
+  StoppableStatus,
+} from '@eimax/workflow-schema';
 export type VersionInfo = { id: string; number: number; createdAt: string };
 /** Erro de ativação salvo no fluxo (código, mensagem e ação sugerida em pt-BR). */
 export type ActivationError = { code: string; message: string; action: string; nodeId?: string; at: string };
@@ -154,51 +171,8 @@ export type NotificationRecord = {
   lead?: { id: string; name: string; company: string; status: string };
 };
 
-export type ExecutionRecord = {
-  versionId?: string;
-  checkpoints?: Array<{
-    id: string;
-    nodeId: string;
-    nextNodeId: string | null;
-    versionId: string;
-    resumeAt: string;
-    expiresAt?: string | null;
-    status: string;
-    suspendedAt: string;
-    resumedAt?: string | null;
-    consumedAt?: string | null;
-    recoveryError?: string | null;
-  }>;
-  errorCode?: string;
-  durationMs?: number | null;
-  id: string;
-  workflowId: string;
-  eventKey: string;
-  status: string;
-  attempt: number;
-  result: any;
-  createdAt: string;
-  finishedAt?: string;
-  stepsCount: number;
-  leadSummary?: {
-    id: string;
-    name: string;
-    company: string;
-    status: string;
-    assignedTo: string | null;
-    tags: string[];
-  } | null;
-  steps: Array<{
-    id: string;
-    nodeId: string;
-    nodeType: string;
-    name: string;
-    status: string;
-    input: any;
-    output: any;
-    durationMs: number;
-    message: string;
-    createdAt: string;
-  }>;
-  notifications?: NotificationRecord[];
-};
+/**
+ * Execução como a API devolve nas listas e na busca. Uma API anterior à migração 21 não manda os campos
+ * novos (`canStop`, `canRetry`, `termination`…): a tela trata a ausência como "não disponível".
+ */
+export type ExecutionRecord = ExecutionListItem;

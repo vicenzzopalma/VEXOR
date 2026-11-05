@@ -104,8 +104,8 @@ test('interruptor Ativo, erro de ativação e aba Execuções do fluxo', async (
   await expect(page.getByRole('tab', { name: 'Execuções' })).toHaveAttribute('aria-selected', 'true');
   await expect(runs).toHaveCount(2);
 
-  // Escolher uma execução volta ao Editor com ela pintada no canvas.
-  await runs.filter({ hasText: 'Bruno Lima' }).getByRole('button').click();
+  // Escolher uma execução volta ao Editor com ela pintada no canvas (a linha também tem "Parar").
+  await runs.filter({ hasText: 'Bruno Lima' }).getByRole('button', { name: /Ver no editor/ }).click();
   await expect(page).not.toHaveURL(/view=runs/);
   await expect(page.getByRole('tab', { name: 'Editor' })).toHaveAttribute('aria-selected', 'true');
   await expect(page.getByTestId('canvas-run')).toContainText(/Execução real/);

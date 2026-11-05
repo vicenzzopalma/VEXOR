@@ -246,8 +246,10 @@ it('falha ao persistir checkpoint desfaz efeitos, etapas e suspensão na mesma t
   try {
     await processUntil(f.execution.id);
     const row = await history(f.execution.id);
-    expect(row.status).toBe('FAILED');
+    // Falha do sistema ao gravar (não de um bloco): quebrada, com o detector registrado.
+    expect(row.status).toBe('CRASHED');
     expect(row.errorCode).toBe('CHECKPOINT_PERSISTENCE_FAILURE');
+    expect((row.termination as { detector?: string } | null)?.detector).toBe('PERSISTENCE_FAILURE');
     expect(row.steps).toHaveLength(0);
     expect(row.checkpoints).toHaveLength(0);
     expect(row.lead?.tags).toEqual([]);

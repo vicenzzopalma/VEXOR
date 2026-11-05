@@ -137,6 +137,50 @@ export function Dialog({
     document.body,
   );
 }
+/**
+ * Repete `callback` a cada `ms` só com a aba visível: para quando a aba fica oculta, chama na hora quando
+ * ela volta e nunca dispara de novo antes de a chamada anterior (promessa) terminar. Não chama ao montar:
+ * a primeira carga é de quem usa o gancho.
+ */
+export function useVisibleInterval(callback: () => unknown, ms: number, enabled = true) {
+  const saved = useRef(callback);
+  saved.current = callback;
+  useEffect(() => {
+    if (!enabled) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let running = false;
+    let stopped = false;
+    const visible = () => document.visibilityState === 'visible';
+    const schedule = () => {
+      clearTimeout(timer);
+      if (!stopped && visible()) timer = setTimeout(() => void tick(), ms);
+    };
+    const tick = async () => {
+      if (stopped || running || !visible()) return;
+      running = true;
+      try {
+        await saved.current();
+      } catch {
+        // Quem chama trata os próprios erros; o ciclo continua.
+      } finally {
+        running = false;
+        schedule();
+      }
+    };
+    const onVisibility = () => {
+      clearTimeout(timer);
+      // Ao voltar, atualiza na hora; uma chamada ainda em andamento agenda a próxima quando terminar.
+      if (visible() && !running) void tick();
+    };
+    schedule();
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [ms, enabled]);
+}
 export function Loading({ message = 'Preparando seu espaço de trabalho…' }: { message?: string }) {
   return (
     <div className="loading-screen" role="status">

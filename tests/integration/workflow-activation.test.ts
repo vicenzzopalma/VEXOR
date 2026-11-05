@@ -161,7 +161,8 @@ describe.sequential('Ativo/inativo por fluxo', () => {
     const v2 = await request(`/workflows/${id}/publish`, 'owner', 'POST', { revision: saved.data.revision });
     expect(v2.data.number).toBe(2);
     expect((await webhook(id)).status).toBe(409);
-    const on = await request(`/workflows/${id}/activate`, 'editor', 'POST', { activationRevision: await activationRevisionOf(id) });
+    // Só o proprietário reativa (decisão do dono, 29/10).
+    const on = await request(`/workflows/${id}/activate`, 'owner', 'POST', { activationRevision: await activationRevisionOf(id) });
     expect(on.status).toBe(201);
     expect(on.data).toMatchObject({ active: true, activationError: null, activeVersion: { number: 2 } });
     const accepted = await webhook(id);
@@ -170,6 +171,34 @@ describe.sequential('Ativo/inativo por fluxo', () => {
     expect(execution.versionId).toBe(v2.data.id);
     const api = await request(`/workflows/${id}/execute`, 'owner', 'POST', { lead: sampleLead });
     expect(api.status).toBe(201);
+  });
+
+  it('só o proprietário reativa: editor recebe 403 sem mudar a revisão, mas pode desativar', async () => {
+    const { id } = await publishedFlow(webhookFlow(`Só o proprietário ${suffix}`));
+    const off = await request(`/workflows/${id}/deactivate`, 'editor', 'POST', {
+      activationRevision: await activationRevisionOf(id),
+    });
+    expect(off.status).toBe(201);
+    expect(off.data.active).toBe(false);
+    const before = await activationRevisionOf(id);
+    const refused = await request(`/workflows/${id}/activate`, 'editor', 'POST', { activationRevision: before });
+    expect(refused.status).toBe(403);
+    expect(refused.data).toMatchObject({
+      code: 'ACTIVATION_OWNER_ONLY',
+      message:
+        'Só o proprietário pode ativar um fluxo desativado. Peça ao proprietário da organização para ativá-lo.',
+    });
+    expect(await activationRevisionOf(id)).toBe(before);
+    expect((await db.workflow.findUniqueOrThrow({ where: { id } })).active).toBe(false);
+    // Recusado antes de qualquer leitura ou validação: um corpo inválido não muda a resposta.
+    expect((await request(`/workflows/${id}/activate`, 'editor', 'POST', {})).data.code).toBe('ACTIVATION_OWNER_ONLY');
+    // O leitor continua com o 403 genérico do guard.
+    const viewer = await request(`/workflows/${id}/activate`, 'viewer', 'POST', { activationRevision: before });
+    expect(viewer.status).toBe(403);
+    expect(viewer.data.code).toBeUndefined();
+    const on = await request(`/workflows/${id}/activate`, 'owner', 'POST', { activationRevision: before });
+    expect(on.status).toBe(201);
+    expect(on.data).toMatchObject({ active: true, activationRevision: before + 1 });
   });
 
   it('viewer é recusado, revisão antiga dá conflito e só uma escrita concorrente vence', async () => {
@@ -197,10 +226,11 @@ describe.sequential('Ativo/inativo por fluxo', () => {
     const draft = webhookFlow(`Outra aba ${suffix}`);
     const { id } = await publishedFlow(draft);
     const draftRevision = await revisionOf(id);
+    // O editor desativa; reativar é só do proprietário.
     for (const action of ['deactivate', 'activate', 'deactivate'])
       expect(
         (
-          await request(`/workflows/${id}/${action}`, 'editor', 'POST', {
+          await request(`/workflows/${id}/${action}`, action === 'activate' ? 'owner' : 'editor', 'POST', {
             activationRevision: await activationRevisionOf(id),
           })
         ).status,

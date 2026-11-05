@@ -37,6 +37,7 @@ import {
   CheckCheck,
   ChevronDown,
   CircleHelp,
+  CircleStop,
   Cloud,
   Download,
   GitBranch,
@@ -69,9 +70,11 @@ import {
   sampleLead,
   leadSchema,
   validateWorkflow,
+  isTerminalStatus,
   type BlockType,
   type Lead,
   type SimulationResult,
+  type StoppableStatus,
   type Workflow as WorkflowModel,
   type WorkflowNode,
 } from '@eimax/workflow-schema';
@@ -80,18 +83,38 @@ import {
   ApiError,
   type ActivationError,
   type ActivationState,
+  type ExecutionDetail,
   type ExecutionRecord,
+  type ExecutionSearchResult,
+  type RetryExecutionResult,
   type WorkflowRecord as WorkflowRecordLite,
 } from '@/lib/api';
-import { Button, Dialog, Loading } from './ui';
+import { Button, Dialog, Loading, useVisibleInterval } from './ui';
 import { blockIcons } from './icons';
 import { WorkflowBlock, type FlowNode, type NodeRunState } from './workflow-node';
 import { Inspector } from './inspector';
 import { useEditorState } from './editor-state';
-import { RunLog } from './run-log';
-import { NodeDetailBody, detailShortcut, stepStatusLabel } from './node-data-view';
-import { ActivationErrorBanner, ActivationSwitch } from './workflow-activation';
-import { WorkflowRuns } from './workflow-runs';
+import { useExecutionDetail } from './run-log';
+import { NodeDetailBody, detailShortcut } from './node-data-view';
+import {
+  ActivationErrorBanner,
+  ActivationSwitch,
+  DeactivateDialog,
+  OWNER_ONLY_RETRY_HINT,
+  PendingRunsNotice,
+  activationBlockedReason,
+} from './workflow-activation';
+import {
+  ExecutionActions,
+  StopManyDialog,
+  WorkflowRuns,
+  describeFilters,
+  errorLabel,
+  stoppableTotal,
+  useControlsSupported,
+  type Notify,
+} from './workflow-runs';
+import { ExecutionLogs, StatusIcon, statusHint, statusLabel } from './execution-logs';
 
 /** Resultado de simulação; com `targetNodeId`, foi um "Testar até este bloco". */
 type SimRun = SimulationResult & { targetNodeId?: string; reachedTarget?: boolean };
@@ -342,6 +365,11 @@ function EditorWorkspace({ id }: { id: string }) {
   const [pickedRun, setPickedRun] = useState<ExecutionRecord>();
   const [activating, setActivating] = useState(false);
   const [hiddenActivationError, setHiddenActivationError] = useState('');
+  // Editor confirma antes de desligar; execuções paráveis que sobraram depois de desativar.
+  const [confirmDeactivate, setConfirmDeactivate] = useState(false);
+  const [pendingRuns, setPendingRuns] = useState<Record<StoppableStatus, number>>();
+  const [stopPending, setStopPending] = useState(false);
+  const controlsSupported = useControlsSupported();
   const [testingNode, setTestingNode] = useState<string>();
   const [testNote, setTestNote] = useState<{ kind: 'ok' | 'warn' | 'error'; text: string }>();
   // Os blocos memorizados chamam sempre a versão atual (lead e detalhe abertos podem ter mudado).
@@ -356,47 +384,45 @@ function EditorWorkspace({ id }: { id: string }) {
   const realRunsSignature = useRef('');
   // Origem padrão do detalhe aberto antes da primeira resposta da lista de execuções.
   const pendingDetailSource = useRef(false);
-  useEffect(() => {
-    let active = true;
-    const load = () =>
+  const loadRealRuns = useCallback(
+    () =>
       api<ExecutionRecord[]>(`/workflows/${id}/executions`)
         .then((rows) => {
-          if (active) {
-            // A lista é consultada a cada 2 s; só troca a referência quando algo mudou de fato, para o
-            // detalhe do bloco não refazer serialização, tabela e esquema sem necessidade.
-            const signature = JSON.stringify(
-              rows.map((r) => [
-                r.id,
-                r.status,
-                r.attempt,
-                r.stepsCount,
-                r.steps?.length,
-                r.finishedAt,
-                r.errorCode,
-                r.checkpoints?.map((c) => c.status),
-              ]),
-            );
-            if (signature !== realRunsSignature.current) {
-              realRunsSignature.current = signature;
-              setRealRuns(rows);
-            }
-            setRealRunError('');
-            setRealRunsLoaded(true);
+          // A lista é consultada a cada 2 s; só troca a referência quando algo mudou de fato, para o
+          // detalhe do bloco não refazer serialização, tabela e esquema sem necessidade.
+          const signature = JSON.stringify(
+            rows.map((r) => [
+              r.id,
+              r.status,
+              r.attempt,
+              r.stepsCount,
+              r.steps?.length,
+              r.finishedAt,
+              r.errorCode,
+              r.checkpoints?.map((c) => c.status),
+              r.retrySuccessId,
+              r.canStop,
+              r.canRetry,
+            ]),
+          );
+          if (signature !== realRunsSignature.current) {
+            realRunsSignature.current = signature;
+            setRealRuns(rows);
           }
+          setRealRunError('');
+          setRealRunsLoaded(true);
         })
         .catch((error) => {
-          if (active) {
-            setRealRunError(error.message);
-            setRealRunsLoaded(true);
-          }
-        });
-    void load();
-    const timer = setInterval(load, 2000);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [id]);
+          setRealRunError(error.message);
+          setRealRunsLoaded(true);
+        }),
+    [id],
+  );
+  useEffect(() => {
+    void loadRealRuns();
+  }, [loadRealRuns]);
+  // A cada 2 s só com a aba visível; volta a consultar na hora quando a aba aparece.
+  useVisibleInterval(loadRealRuns, 2000);
   const [execution, setExecution] = useState<Record<string, string>>({});
   // A simulação desta sessão pinta o canvas até o usuário limpar ou escolher uma execução real.
   const [simPainted, setSimPainted] = useState(false);
@@ -476,10 +502,28 @@ function EditorWorkspace({ id }: { id: string }) {
   const issues = useMemo(() => (flow ? validateWorkflow(flow) : []), [flow]);
   const activeNode = flow?.nodes.find((n) => n.id === selected[0]);
   const detailNode = flow?.nodes.find((n) => n.id === detailNodeId);
-  const findReal = (runId?: string) =>
+  const findListed = (runId?: string) =>
     runId ? (realRuns.find((r) => r.id === runId) ?? (pickedRun?.id === runId ? pickedRun : undefined)) : undefined;
+  // Execução real exibida: o detalhe (GET /executions/:id, consultado enquanto ela anda) tem prioridade
+  // sobre o item da lista; sem ele (API antiga, outra empresa), fica o item.
+  const listedReal = findListed(realRunId);
+  const { detail: realDetail, reload: reloadRealDetail } = useExecutionDetail(realRunId, listedReal);
+  const shownReal: ExecutionRecord | ExecutionDetail | undefined = realDetail ?? listedReal;
+  const findReal = (runId?: string) => (runId && realDetail?.id === runId ? realDetail : findListed(runId));
   const detailRun = detailSource === 'simulation' ? run : findReal(detailSource);
-  const shownReal = findReal(realRunId);
+  // A lista do fluxo (2 s) percebe mudanças da execução exibida (terminou, foi repetida): recarrega o detalhe.
+  const listedSignature = listedReal
+    ? `${listedReal.status}|${listedReal.stepsCount}|${listedReal.retrySuccessId ?? ''}|${listedReal.finishedAt ?? ''}`
+    : '';
+  const detailSignature = realDetail
+    ? `${realDetail.status}|${realDetail.stepsCount}|${realDetail.retrySuccessId ?? ''}|${realDetail.finishedAt ?? ''}`
+    : '';
+  const reloadDetailRef = useRef(reloadRealDetail);
+  reloadDetailRef.current = reloadRealDetail;
+  const detailStale = !!listedSignature && !!detailSignature && listedSignature !== detailSignature;
+  useEffect(() => {
+    if (detailStale) void reloadDetailRef.current();
+  }, [detailStale, listedSignature]);
   /**
    * Estado de cada bloco e ramo tomado por cada condição, vindos da execução real escolhida
    * (prioridade) ou da simulação desta sessão. Sem execução escolhida, o canvas fica neutro.
@@ -532,16 +576,18 @@ function EditorWorkspace({ id }: { id: string }) {
                     ? 'running'
                     : undefined;
         if (state) states[step.nodeId] = state;
-        if (typeof step.output?.branch === 'string') branches[step.nodeId] = step.output.branch;
+        const branch = (step.output as { branch?: unknown } | null | undefined)?.branch;
+        if (typeof branch === 'string') branches[step.nodeId] = branch;
       }
-      // Execução encerrada: blocos sem etapa registrada não foram percorridos, desde que existissem
-      // na versão executada (sem a lista dessa versão, nenhum bloco é marcado por suposição).
+      // Execução encerrada (concluída, falhou, cancelada ou quebrada): blocos sem etapa registrada não
+      // foram percorridos, desde que existissem na versão executada (sem a lista dessa versão, nenhum
+      // bloco é marcado por suposição).
       const existed = !shownReal.versionId
         ? () => true
         : runVersion && versionNodes?.number === runVersion.number
           ? (nodeId: string) => versionNodes.ids.includes(nodeId)
           : () => false;
-      if (['COMPLETED', 'FAILED'].includes(shownReal.status))
+      if (isTerminalStatus(shownReal.status))
         flow?.nodes.forEach((n) => existed(n.id) && (states[n.id] ??= 'skipped'));
       return { source: 'real' as const, states, branches };
     }
@@ -561,10 +607,11 @@ function EditorWorkspace({ id }: { id: string }) {
     setExecution({});
   };
   const openNode = useCallback(
-    (nodeId: string) => {
+    // Pelo painel de logs o inspetor fica como está (no celular ele cobriria o painel).
+    (nodeId: string, showInspector = true) => {
       setSelected([nodeId]);
       setSelectedEdges([]);
-      setInspector(true);
+      if (showInspector) setInspector(true);
       setDetailNodeId(nodeId);
       setDetailSource(realRunId ?? (run ? 'simulation' : (realRuns[0]?.id ?? '')));
       pendingDetailSource.current = !realRunId && !run && !realRunsLoaded;
@@ -1153,18 +1200,31 @@ function EditorWorkspace({ id }: { id: string }) {
   testUntilRef.current = testUntil;
   const published = state.versions.length > 0;
   const live = state.activation.active && published;
+  const isOwner = state.role === 'owner';
+  const canControl = state.role === 'owner' || state.role === 'editor';
   const canToggle = !readOnly && state.activation.revision !== undefined;
-  const activationDisabledReason = readOnly
-    ? state.archived
-      ? 'Fluxo arquivado: restaure antes de ativar.'
-      : 'Somente proprietário ou editor pode ativar ou desativar.'
-    : !published
-      ? 'Publique uma versão para ativar este fluxo.'
-      : undefined;
+  // Decisão do dono: o editor desliga (com confirmação), mas só o proprietário religa.
+  const activationDisabledReason = activationBlockedReason({
+    role: state.role,
+    archived: state.archived,
+    published,
+    on: live,
+  });
+  const notify: Notify = (text, tone = 'ok') => (tone === 'error' ? state.setError(text) : setToast(text));
+  /** Desativar não interrompe o que já foi criado: confere as execuções paráveis deste fluxo. */
+  const checkPendingRuns = async () => {
+    try {
+      const found = await api<ExecutionSearchResult>(`/executions/search?workflowId=${encodeURIComponent(id)}`);
+      setPendingRuns(found.stoppable && stoppableTotal(found.stoppable) > 0 ? found.stoppable : undefined);
+    } catch {
+      setPendingRuns(undefined);
+    }
+  };
   /** Liga ou desliga o fluxo; um erro de ativação fica salvo no fluxo e aparece no cabeçalho. */
   const setActive = async (next: boolean) => {
     if (!canToggle || activating) return;
     setActivating(true);
+    setConfirmDeactivate(false);
     state.setError('');
     try {
       // Revisão própria do interruptor: o rascunho continua salvando com a revisão dele.
@@ -1181,8 +1241,12 @@ function EditorWorkspace({ id }: { id: string }) {
       setToast(
         result.active
           ? `Fluxo ativo: a versão ${result.activeVersion?.number ?? ''} recebe eventos.`
-          : 'Fluxo inativo: nenhum gatilho cria execuções até você ativá-lo de novo.',
+          : isOwner
+            ? 'Fluxo inativo: nenhum gatilho cria execuções até você ativá-lo de novo.'
+            : 'Fluxo inativo: nenhum gatilho cria execuções até o proprietário ativá-lo de novo.',
       );
+      if (result.active) setPendingRuns(undefined);
+      else void checkPendingRuns();
     } catch (error) {
       const saved = error instanceof ApiError ? (error.body.activationError as ActivationError | undefined) : undefined;
       const latest = error instanceof ApiError ? (error.body.workflow as ActivationState | undefined) : undefined;
@@ -1191,6 +1255,8 @@ function EditorWorkspace({ id }: { id: string }) {
         setHiddenActivationError('');
       } else {
         state.setError((error as Error).message);
+        // O papel mudou (deixou de ser proprietário): mostra a mensagem do servidor e recarrega o papel.
+        if (error instanceof ApiError && error.body.code === 'ACTIVATION_OWNER_ONLY') void state.refreshRole();
         // Conflito: outra aba mudou o interruptor; atualiza o estado sem tocar no rascunho.
         if (error instanceof ApiError && error.status === 409)
           await api<WorkflowRecordLite>(`/workflows/${id}`)
@@ -1211,6 +1277,39 @@ function EditorWorkspace({ id }: { id: string }) {
   const activationErrorNode = activationError?.nodeId
     ? flow?.nodes.find((n) => n.id === activationError.nodeId)
     : undefined;
+  /** Passa a exibir outra execução real no canvas e no painel (repetição, "Ver original", "Ver repetição"). */
+  const showExecution = async (executionId: string, item?: ExecutionRecord) => {
+    let found = item ?? findListed(executionId);
+    if (!found)
+      try {
+        found = await api<ExecutionDetail>(`/executions/${executionId}`);
+      } catch (error) {
+        state.setError((error as Error).message);
+        return;
+      }
+    playback.current++;
+    setPickedRun(found);
+    setRealRunId(executionId);
+    setSimPainted(false);
+    setShowRun(false);
+  };
+  const onRealRetried = (result: RetryExecutionResult) => {
+    void showExecution(result.execution.id, result.execution);
+    void loadRealRuns();
+  };
+  const nodeName = (nodeId: string) => flow?.nodes.find((n) => n.id === nodeId)?.name;
+  // "X de Y blocos": total da versão executada quando conhecida; sem versão registrada, o rascunho.
+  const realTotal =
+    runVersion && versionNodes?.number === runVersion.number
+      ? versionNodes.ids.length
+      : !shownReal?.versionId
+        ? flow?.nodes.length
+        : undefined;
+  const realVersionLabel = runVersion
+    ? `versão ${runVersion.number}${runVersion.id === state.versions[0]?.id ? '' : ' (anterior à mais recente)'}`
+    : realDetail?.version
+      ? `versão ${realDetail.version.number}`
+      : undefined;
   const exportDraft = () => {
     const url = URL.createObjectURL(new Blob([JSON.stringify(flow, null, 2)], { type: 'application/json' }));
     const a = document.createElement('a');
@@ -1290,14 +1389,18 @@ function EditorWorkspace({ id }: { id: string }) {
           </button>
         </div>
         {state.activation.revision !== undefined && (
-        <div className="editor-activation">
-          <ActivationSwitch
-            on={live}
-            busy={activating}
-            disabledReason={activationDisabledReason}
-            onToggle={() => void setActive(!live)}
-          />
-        </div>
+          <div className="editor-activation">
+            <ActivationSwitch
+              on={live}
+              busy={activating}
+              disabledReason={activationDisabledReason}
+              onToggle={() => {
+                // O editor confirma antes de desligar: depois, só o proprietário religa.
+                if (live && !isOwner) setConfirmDeactivate(true);
+                else void setActive(!live);
+              }}
+            />
+          </div>
         )}
         <div className="editor-actions">
           <button
@@ -1415,7 +1518,8 @@ function EditorWorkspace({ id }: { id: string }) {
           error={activationError}
           nodeName={activationErrorNode?.name}
           busy={activating}
-          canRetry={canToggle && published}
+          canRetry={canToggle && published && isOwner}
+          retryHint={state.role === 'editor' ? OWNER_ONLY_RETRY_HINT : undefined}
           onRetry={() => void setActive(true)}
           onShowNode={
             activationErrorNode
@@ -1431,12 +1535,28 @@ function EditorWorkspace({ id }: { id: string }) {
           onDismiss={() => setHiddenActivationError(activationError.at)}
         />
       )}
+      {pendingRuns && !live && (
+        <PendingRunsNotice
+          count={stoppableTotal(pendingRuns)}
+          action={
+            canControl && controlsSupported ? (
+              <Button onClick={() => setStopPending(true)}>
+                <CircleStop size={14} aria-hidden="true" />
+                Parar execuções
+              </Button>
+            ) : undefined
+          }
+          onDismiss={() => setPendingRuns(undefined)}
+        />
+      )}
       {view === 'runs' ? (
         <div className="editor-runs" id="editor-panel" role="tabpanel" aria-labelledby="editor-tab-runs">
           <WorkflowRuns
             workflowId={id}
+            workflowName={flow.name}
             versions={state.versions}
             selectedId={realRunId}
+            role={state.role}
             onPick={(row) => {
               playback.current++;
               setPickedRun(row);
@@ -1649,16 +1769,24 @@ function EditorWorkspace({ id }: { id: string }) {
                         : 'Simulação desta sessão, calculada sobre o rascunho no momento do teste.'
                     }
                   >
-                    <span className={`vx-run-dot ${canvasRun.source}`} aria-hidden="true" />
+                    {canvasRun.source === 'real' && shownReal ? (
+                      <span className={`vx-run-chip-state state-${shownReal.status.toLowerCase()}`}>
+                        <StatusIcon status={shownReal.status} />
+                      </span>
+                    ) : (
+                      <span className={`vx-run-dot ${canvasRun.source}`} aria-hidden="true" />
+                    )}
                     <span className="vx-run-short">
-                      {canvasRun.source === 'simulation' ? 'Simulação' : 'Execução real'}
+                      {canvasRun.source === 'simulation'
+                        ? 'Simulação'
+                        : `Execução real · ${statusLabel(shownReal?.status ?? '')}`}
                     </span>
                     <span className="vx-run-long">
                       {canvasRun.source === 'simulation'
                         ? run?.targetNodeId
                           ? `Exibindo o teste até “${flow.nodes.find((n) => n.id === run.targetNodeId)?.name ?? 'bloco'}”${run.reachedTarget ? '' : ' · bloco não alcançado'}`
                           : 'Exibindo a simulação desta sessão'
-                        : `Exibindo a execução real${shownReal?.leadSummary?.name ? ` de ${shownReal.leadSummary.name}` : ''} · ${stepStatusLabel(shownReal?.status ?? '')}${versionNote}`}
+                        : `Exibindo a execução real${shownReal?.leadSummary?.name ? ` de ${shownReal.leadSummary.name}` : ''} · ${statusLabel(shownReal?.status ?? '')}${versionNote}`}
                     </span>
                     <button type="button" onClick={clearCanvasRun} aria-label="Limpar execução do canvas">
                       <X size={13} aria-hidden="true" />
@@ -1782,22 +1910,25 @@ function EditorWorkspace({ id }: { id: string }) {
               <strong>Execuções reais</strong>
               {realRuns.slice(0, 3).map((row) => (
                 <button
-                  className={`btn${realRunId === row.id ? ' is-active' : ''}`}
+                  className={`btn vx-run-pill state-${row.status.toLowerCase()}${realRunId === row.id ? ' is-active' : ''}`}
                   key={row.id}
                   aria-pressed={realRunId === row.id}
-                  title={
+                  title={`${statusHint(row.status)} ${
                     realRunId === row.id
-                      ? 'Clique de novo para voltar o canvas ao estado sem execução'
-                      : 'Mostrar esta execução no canvas'
-                  }
-                  onClick={() => (realRunId === row.id ? clearCanvasRun() : setRealRunId(row.id))}
+                      ? 'Clique de novo para voltar o canvas ao estado sem execução.'
+                      : 'Mostrar esta execução no canvas.'
+                  }`}
+                  onClick={() => {
+                    if (realRunId === row.id) clearCanvasRun();
+                    else {
+                      // O painel mostra a execução pintada no canvas: a real escolhida toma o lugar da simulação.
+                      setRealRunId(row.id);
+                      setShowRun(false);
+                    }
+                  }}
                 >
-                  {row.status === 'SUSPENDED'
-                    ? 'Aguardando'
-                    : row.status === 'COMPLETED'
-                      ? 'Concluída'
-                      : row.status}{' '}
-                  · {row.leadSummary?.name}
+                  <StatusIcon status={row.status} />
+                  {statusLabel(row.status)} · {row.leadSummary?.name}
                   {row.status === 'SUSPENDED' &&
                     row.checkpoints?.at(-1) &&
                     ` · ${new Date(row.checkpoints.at(-1)!.resumeAt).toLocaleString('pt-BR')}`}
@@ -1810,8 +1941,54 @@ function EditorWorkspace({ id }: { id: string }) {
               Histórico real: {realRunError}
             </p>
           )}
-          {shownReal && <RunLog run={{ ...shownReal, mode: 'real' }} onClose={clearCanvasRun} />}
-          {run && showRun && <RunLog run={run} onClose={() => setShowRun(false)} />}
+          {/* Painel de logs: a execução pintada no canvas (real escolhida ou a simulação desta sessão). */}
+          {shownReal ? (
+            <ExecutionLogs
+              execution={shownReal}
+              totalBlocks={realTotal}
+              versionLabel={realVersionLabel}
+              reason={shownReal.errorCode ? errorLabel(shownReal.errorCode) : undefined}
+              nodeName={nodeName}
+              actions={
+                <ExecutionActions
+                  execution={shownReal}
+                  detail={realDetail}
+                  onStopped={(result) => {
+                    if (pickedRun?.id === result.execution.id) setPickedRun(result.execution);
+                    void reloadRealDetail();
+                    void loadRealRuns();
+                  }}
+                  onRetried={onRealRetried}
+                  onRefresh={() => {
+                    void reloadRealDetail();
+                    void loadRealRuns();
+                  }}
+                  onNotice={notify}
+                />
+              }
+              onShowExecution={(executionId) => void showExecution(executionId)}
+              onClose={clearCanvasRun}
+              onSelectNode={(nodeId) => {
+                setSelected([nodeId]);
+                setSelectedEdges([]);
+              }}
+              onOpenNode={(nodeId) => openNode(nodeId, false)}
+            />
+          ) : (
+            run &&
+            showRun && (
+              <ExecutionLogs
+                simulation={run}
+                nodeName={nodeName}
+                onClose={() => setShowRun(false)}
+                onSelectNode={(nodeId) => {
+                  setSelected([nodeId]);
+                  setSelectedEdges([]);
+                }}
+                onOpenNode={(nodeId) => openNode(nodeId, false)}
+              />
+            )
+          )}
         </div>
         {inspector && !detailNode && (
           <Inspector
@@ -1862,14 +2039,20 @@ function EditorWorkspace({ id }: { id: string }) {
                       {new Date(run.createdAt).toLocaleString('pt-BR')}
                     </option>
                   )}
-                  {[...realRuns, ...(pickedRun && !realRuns.some((r) => r.id === pickedRun.id) ? [pickedRun] : [])].map(
-                    (item) => (
-                      <option key={item.id} value={item.id}>
-                        Execução real · {new Date(item.createdAt).toLocaleString('pt-BR')} ·{' '}
-                        {stepStatusLabel(item.status)}
-                      </option>
+                  {[
+                    ...realRuns,
+                    ...[pickedRun, shownReal].filter(
+                      (item, index, all): item is ExecutionRecord =>
+                        !!item &&
+                        !realRuns.some((r) => r.id === item.id) &&
+                        all.findIndex((other) => other?.id === item.id) === index,
                     ),
-                  )}
+                  ].map((item) => (
+                    <option key={item.id} value={item.id} title={statusHint(item.status)}>
+                      Execução real · {new Date(item.createdAt).toLocaleString('pt-BR')} ·{' '}
+                      {statusLabel(item.status)}
+                    </option>
+                  ))}
                 </select>
                 {!readOnly && (
                   <div className="flow-detail-test">
@@ -2188,9 +2371,38 @@ function EditorWorkspace({ id }: { id: string }) {
             {detailShortcut} vão para o bloco anterior e o próximo, fora dos campos de texto; arraste um campo
             da Entrada até um parâmetro de texto para inserir a variável. “Testar até este bloco” (na barra do
             bloco e no detalhe) simula só o trecho até ele, sem enviar nada. O interruptor “Ativo” liga ou desliga
-            todos os gatilhos do fluxo; a aba Execuções lista as execuções reais e mostra a escolhida no canvas.
+            todos os gatilhos do fluxo: o editor pode desligar, mas só o proprietário religa um fluxo desativado.
+            A aba Execuções lista as execuções reais e mostra a escolhida no canvas.
+          </div>
+          <div className="info-box">
+            Painel de logs (embaixo do canvas): com o foco na lista de etapas, J ou seta para baixo vai para a
+            próxima etapa, K ou seta para cima para a anterior, Home e End para a primeira e a última, Enter abre
+            o detalhe do bloco e Esc limpa a seleção. Arraste a borda de cima do painel (ou use as setas nela)
+            para mudar a altura; clique no título para recolher ou expandir.
           </div>
         </Dialog>
+      )}
+      {confirmDeactivate && (
+        <DeactivateDialog
+          name={flow.name}
+          busy={activating}
+          onConfirm={() => void setActive(false)}
+          onClose={() => setConfirmDeactivate(false)}
+        />
+      )}
+      {stopPending && pendingRuns && (
+        <StopManyDialog
+          stoppable={pendingRuns}
+          filters={{ workflowId: id }}
+          filterText={describeFilters({ flowName: flow.name, scope: 'Este fluxo' })}
+          onClose={() => setStopPending(false)}
+          onDone={() => {
+            setStopPending(false);
+            setPendingRuns(undefined);
+            void loadRealRuns();
+          }}
+          onNotice={notify}
+        />
       )}
     </main>
   );

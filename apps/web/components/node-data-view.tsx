@@ -16,7 +16,14 @@ import {
   X,
 } from 'lucide-react';
 import { VARIABLE_DRAG_TYPE, BLOCKED_DRAG_TYPE } from './variable-input';
-import { leadVariables, stepVariables, type Workflow, type WorkflowNode } from '@eimax/workflow-schema';
+import {
+  executionStatusLabels,
+  leadVariables,
+  stepVariables,
+  type ExecutionStatus,
+  type Workflow,
+  type WorkflowNode,
+} from '@eimax/workflow-schema';
 import { Button } from './ui';
 
 /** Vistas de dados do detalhe do bloco: tabela, JSON e esquema, com busca, cópia e arraste. */
@@ -438,6 +445,7 @@ export function DataPane({
   variableFor,
   fileName,
   toolbar,
+  draggable,
 }: {
   side: 'input' | 'output';
   label: string;
@@ -446,6 +454,8 @@ export function DataPane({
   variableFor?: (path: DataPath) => string | undefined;
   fileName: string;
   toolbar?: ReactNode;
+  /** Campos arrastáveis até um parâmetro; padrão: só na Entrada. O painel de logs é somente leitura. */
+  draggable?: boolean;
 }) {
   const searchId = useId();
   const [view, setView] = useState<DataView>(() => readView(side));
@@ -487,7 +497,7 @@ export function DataPane({
     root,
     query,
     variableFor,
-    draggable: side === 'input',
+    draggable: draggable ?? side === 'input',
     copy: (text, what, anchor) => {
       void copyText(text, anchor).then((ok) => {
         clearTimeout(noticeTimer.current);
@@ -683,20 +693,19 @@ const isTyping = (target: EventTarget | null) =>
   );
 // Teclas sem modificador: Alt + Shift troca o idioma do teclado no Windows e Ctrl + Alt equivale a AltGr.
 export const detailShortcut = '[ e ]';
-/** Rótulos em pt-BR dos estados de execução e de etapa (também usados pelo editor). */
+/**
+ * Rótulos em pt-BR dos estados de etapa (concluída, falhou, não executada). Estados de execução usam os
+ * rótulos do pacote compartilhado (`executionStatusLabels`).
+ */
+const stepLabels: Record<string, string> = {
+  success: 'Concluída',
+  failed: 'Falhou',
+  skipped: 'Não executada',
+  running: 'Em andamento',
+  completed: 'Concluída',
+};
 export const stepStatusLabel = (status: string) =>
-  ({
-    success: 'Concluída',
-    failed: 'Falhou',
-    skipped: 'Não executada',
-    running: 'Em andamento',
-    completed: 'Concluída',
-    COMPLETED: 'Concluída',
-    FAILED: 'Falhou',
-    QUEUED: 'Na fila',
-    RUNNING: 'Em andamento',
-    SUSPENDED: 'Aguardando',
-  })[status] ?? status;
+  executionStatusLabels[status as ExecutionStatus] ?? stepLabels[String(status).toLowerCase()] ?? status;
 const dragTypes = [VARIABLE_DRAG_TYPE, BLOCKED_DRAG_TYPE];
 const isFieldDrag = (event: globalThis.DragEvent) =>
   !!event.dataTransfer && [...event.dataTransfer.types].some((type) => dragTypes.includes(type));
